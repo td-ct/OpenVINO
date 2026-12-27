@@ -171,6 +171,9 @@ void testManifests() {
     CHECK(ovwb::toString(models[0].tier) == "simple");
     CHECK(ovwb::toString(models[1].tier) == "medium");
     CHECK(ovwb::toString(models[2].tier) == "heavy");
+    checkNear(models[0].gflops, 0.72);
+    checkNear(models[1].gflops, 0.6);
+    checkNear(models[2].gflops, 7.8);
     CHECK(ovwb::findModel(models, "resnet101").artifact.sizeBytes == 178914043);
     CHECK(std::filesystem::exists(models[0].labelsPath));
     const auto dependencies = ovwb::loadDependencyCatalog(root / "config" / "dependencies.json");
@@ -262,6 +265,27 @@ void testSequentialBenchmark() {
     CHECK(result.predictions.front().label == "three");
 }
 
+void testAchievedTops() {
+    checkNear(ovwb::computeAchievedTops(7.8e9, 100.0), 0.78);
+    checkNear(ovwb::computeAchievedTops(0.0, 100.0), 0.0);
+    checkNear(ovwb::computeAchievedTops(7.8e9, 0.0), 0.0);
+    FakeEngine engine;
+    ovwb::BenchmarkRunner runner(engine, {"zero", "one", "three"});
+    ovwb::BenchmarkOptions options;
+    options.warmupIterations = 0;
+    options.iterations = 2;
+    options.flopsPerInference = 2e9;
+    const auto result = runner.run(fakeModel(), {1.0F, 2.0F, 3.0F},
+                                   {{"NPU"}, ovwb::ExecutionMode::Single}, options);
+    CHECK(result.success);
+    CHECK(result.achievedTops > 0.0);
+    checkNear(result.achievedTops, ovwb::computeAchievedTops(2e9, result.throughputFps));
+    options.flopsPerInference = -1.0;
+    const auto invalid = runner.run(fakeModel(), {1.0F, 2.0F, 3.0F},
+                                    {{"NPU"}, ovwb::ExecutionMode::Single}, options);
+    CHECK(!invalid.success);
+}
+
 void testParallelBenchmark() {
     FakeEngine engine;
     ovwb::BenchmarkRunner runner(engine, {"zero", "one", "three"});
@@ -305,6 +329,7 @@ void testResultFiles() {
     result.success = true;
     result.completedIterations = 2;
     result.throughputFps = 10.0;
+    result.achievedTops = 0.5;
     result.latency.meanMs = 100.0;
     result.predictions = {{0, "tench", 0.75}};
     const std::vector<ovwb::BenchmarkResult> results{result};
@@ -315,7 +340,9 @@ void testResultFiles() {
     const auto json = ovwb::Json::parse(readText(jsonPath));
     CHECK(json.at("results").arrayItems().size() == 1);
     CHECK(json.at("results").arrayItems()[0].at("modelId").stringValue() == "fake");
+    checkNear(json.at("results").arrayItems()[0].at("achievedTops").numberValue(), 0.5);
     CHECK(readText(csvPath).find("throughputFps") != std::string::npos);
+    CHECK(readText(csvPath).find("achievedTops") != std::string::npos);
     std::filesystem::remove_all(directory);
 }
 
@@ -525,6 +552,7 @@ int main() {
         {"image and preprocessing", testImageAndPreprocessing},
         {"postprocessing", testPostprocessing},
         {"latency stats", testLatencyStats},
+        {"achieved tops", testAchievedTops},
         {"sequential benchmark", testSequentialBenchmark},
         {"parallel benchmark", testParallelBenchmark},
         {"benchmark errors and background", testBenchmarkErrorsAndBackground},

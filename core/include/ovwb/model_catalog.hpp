@@ -33,6 +33,9 @@ struct ModelDescriptor {
     std::string displayName;
     ModelTier tier = ModelTier::Simple;
     std::string task;
+    // Approximate compute cost per inference in GFLOPs (2 FLOPs per MAC, 224x224 input).
+    // 0 means unknown; used to report achieved TOPS next to the measured throughput.
+    double gflops = 0.0;
     Artifact artifact;
     Preprocessing preprocessing;
     std::filesystem::path localPath;

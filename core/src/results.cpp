@@ -96,6 +96,7 @@ void writeResultsJson(const std::filesystem::path& path, const std::vector<Bench
         output << "      \"compileMs\": " << result.compileMs << ",\n";
         output << "      \"wallMs\": " << result.wallMs << ",\n";
         output << "      \"throughputFps\": " << result.throughputFps << ",\n";
+        output << "      \"achievedTops\": " << result.achievedTops << ",\n";
         output << "      \"completedIterations\": " << result.completedIterations << ",\n";
         output << "      \"latency\": {\"meanMs\": " << result.latency.meanMs
                << ", \"medianMs\": " << result.latency.medianMs
@@ -122,7 +123,7 @@ void writeResultsCsv(const std::filesystem::path& path, const std::vector<Benchm
     auto output = openOutput(path);
     output << std::setprecision(10);
     output << "modelId,mode,devices,openVinoDevice,success,error,compileMs,wallMs,throughputFps,"
-              "completedIterations,meanMs,medianMs,p95Ms,p99Ms,minMs,maxMs,top1Label,top1Probability\n";
+              "achievedTops,completedIterations,meanMs,medianMs,p95Ms,p99Ms,minMs,maxMs,top1Label,top1Probability\n";
     for (const auto& result : results) {
         const std::string openVinoDevice = result.combination.mode == ExecutionMode::Parallel
             ? "" : result.combination.openVinoDevice();
@@ -137,6 +138,7 @@ void writeResultsCsv(const std::filesystem::path& path, const std::vector<Benchm
                << result.compileMs << ','
                << result.wallMs << ','
                << result.throughputFps << ','
+               << result.achievedTops << ','
                << result.completedIterations << ','
                << result.latency.meanMs << ','
                << result.latency.medianMs << ','

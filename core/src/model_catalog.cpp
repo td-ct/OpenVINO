@@ -93,6 +93,12 @@ std::vector<ModelDescriptor> loadModelCatalog(const std::filesystem::path& manif
         if (model.task != "classification") {
             throw std::runtime_error("Unsupported model task: " + model.task);
         }
+        if (item.contains("gflops")) {
+            model.gflops = item.at("gflops").numberValue();
+            if (model.gflops < 0) {
+                throw std::runtime_error("Model GFLOPs must not be negative: " + model.id);
+            }
+        }
         model.artifact = parseArtifact(item.at("artifact"));
         model.preprocessing = parsePreprocessing(item.at("preprocessing"));
         model.localPath = (manifestPath.parent_path() / item.at("localPath").stringValue()).lexically_normal();

@@ -33,6 +33,9 @@ void validateOptions(const BenchmarkOptions& options) {
     if (options.backgroundDelay.count() < 0) {
         throw std::invalid_argument("Background delay must not be negative");
     }
+    if (options.flopsPerInference < 0) {
+        throw std::invalid_argument("FLOPs per inference must not be negative");
+    }
 }
 
 }
@@ -106,6 +109,7 @@ BenchmarkResult BenchmarkRunner::runSequential(const ModelDescriptor& model, con
     result.completedIterations = options.iterations;
     result.latency = calculateLatencyStats(samples);
     result.throughputFps = result.wallMs > 0 ? options.iterations * 1000.0 / result.wallMs : 0.0;
+    result.achievedTops = computeAchievedTops(options.flopsPerInference, result.throughputFps);
     result.predictions = topK(lastOutput, labels_, 5);
     result.success = true;
     return result;
@@ -187,9 +191,17 @@ BenchmarkResult BenchmarkRunner::runParallel(const ModelDescriptor& model, const
     }
     result.latency = calculateLatencyStats(samples);
     result.throughputFps = result.wallMs > 0 ? result.completedIterations * 1000.0 / result.wallMs : 0.0;
+    result.achievedTops = computeAchievedTops(options.flopsPerInference, result.throughputFps);
     result.predictions = topK(workerOutputs.front(), labels_, 5);
     result.success = true;
     return result;
+}
+
+double computeAchievedTops(double flopsPerInference, double throughputFps) {
+    if (flopsPerInference <= 0.0 || throughputFps <= 0.0) {
+        return 0.0;
+    }
+    return flopsPerInference * throughputFps / 1e12;
 }
 
 LatencyStats calculateLatencyStats(std::vector<double> samples) {

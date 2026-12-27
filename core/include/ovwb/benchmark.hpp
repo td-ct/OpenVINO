@@ -17,6 +17,8 @@ struct BenchmarkOptions {
     std::size_t iterations = 100;
     bool background = false;
     std::chrono::milliseconds backgroundDelay{0};
+    // Compute cost of one inference in FLOPs; 0 disables the achieved-TOPS report.
+    double flopsPerInference = 0.0;
 };
 
 struct LatencyStats {
@@ -36,6 +38,8 @@ struct BenchmarkResult {
     double compileMs = 0.0;
     double wallMs = 0.0;
     double throughputFps = 0.0;
+    // flopsPerInference * throughputFps / 1e12; 0 when no FLOPs were supplied.
+    double achievedTops = 0.0;
     std::size_t completedIterations = 0;
     LatencyStats latency;
     std::vector<Prediction> predictions;
@@ -74,5 +78,7 @@ private:
 };
 
 LatencyStats calculateLatencyStats(std::vector<double> samples);
+
+double computeAchievedTops(double flopsPerInference, double throughputFps);
 
 }

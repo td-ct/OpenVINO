@@ -63,6 +63,15 @@ std::size_t parseSize(const std::string& value, bool allowZero = false) {
     return static_cast<std::size_t>(parsed);
 }
 
+double parsePositiveDouble(const std::string& value) {
+    std::size_t consumed = 0;
+    const double parsed = std::stod(value, &consumed);
+    if (consumed != value.size() || parsed <= 0.0) {
+        throw std::invalid_argument("Invalid numeric argument: " + value);
+    }
+    return parsed;
+}
+
 std::string fileNameFromUrl(const std::string& url) {
     const auto query = url.find('?');
     const auto end = query == std::string::npos ? url.size() : query;
@@ -101,6 +110,7 @@ struct Settings {
     std::filesystem::path outputPrefix;
     std::size_t iterations = 20;
     std::size_t warmupIterations = 3;
+    double flopsGflops = 0.0;
     bool background = false;
     bool imageSelected = false;
     std::chrono::milliseconds backgroundDelay{0};
@@ -182,6 +192,7 @@ private:
             else if (argument == "--matrix") settings_.matrix = requireValue(arguments, i);
             else if (argument == "--iterations") settings_.iterations = parseSize(requireValue(arguments, i));
             else if (argument == "--warmup") settings_.warmupIterations = parseSize(requireValue(arguments, i), true);
+            else if (argument == "--flops") settings_.flopsGflops = parsePositiveDouble(requireValue(arguments, i));
             else if (argument == "--background") settings_.background = true;
             else if (argument == "--background-delay-ms") {
                 settings_.backgroundDelay = std::chrono::milliseconds(parseSize(requireValue(arguments, i), true));
@@ -510,7 +521,11 @@ private:
         }
         std::cout << "     compile " << result.compileMs << " ms | mean " << result.latency.meanMs
                   << " ms | median " << result.latency.medianMs << " ms | p95 " << result.latency.p95Ms
-                  << " ms | " << result.throughputFps << " FPS\n";
+                  << " ms | " << result.throughputFps << " FPS";
+        if (result.achievedTops > 0.0) {
+            std::cout << " | " << result.achievedTops << " TOPS";
+        }
+        std::cout << '\n';
         if (!result.predictions.empty()) {
             std::cout << "     Top-1: " << result.predictions.front().label << " ("
                       << result.predictions.front().probability * 100.0 << "%)\n";
@@ -557,6 +572,8 @@ private:
                 options.warmupIterations = settings_.warmupIterations;
                 options.background = settings_.background;
                 options.backgroundDelay = settings_.backgroundDelay;
+                const double gflops = settings_.flopsGflops > 0.0 ? settings_.flopsGflops : model.gflops;
+                options.flopsPerInference = gflops * 1e9;
                 auto result = runner.run(model, input, combination, options);
                 printResult(result);
                 lastResults_.push_back(std::move(result));
@@ -652,11 +669,14 @@ private:
                      "  --install <dependency-id>\n"
                      "  --benchmark [--model all] [--matrix recommended|all|single|hetero|parallel]\n"
                      "              [--image path] [--iterations 20] [--warmup 3]\n"
-                     "              [--background] [--background-delay-ms 10] [--output prefix]\n"
+                     "              [--flops <gflops>] [--background] [--background-delay-ms 10]\n"
+                     "              [--output prefix]\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
                      "                 --runtime-root <dir> (OpenVINO toolkit root; only the\n"
                      "                 matching Debug/Release directories are registered)\n"
+                     "--flops overrides the per-model GFLOPs from config/models.json and adds\n"
+                     "achieved TOPS (GFLOPs x FPS / 1000) to each benchmark result.\n"
                      "Without a command the interactive menu starts. B starts the benchmark.\n";
     }
 };
