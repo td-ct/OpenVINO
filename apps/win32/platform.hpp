@@ -51,6 +51,7 @@ std::vector<std::string> openVinoDeviceDetails(const std::string& device);
 
 struct SyntheticPeakResult {
     std::string device;
+    std::uint64_t size = 0;      // matrix dimension M=N=K of this run
     bool success = false;
     std::string error;
     std::string executionNote;  // which graph variant was executed
@@ -62,10 +63,11 @@ struct SyntheticPeakResult {
     double checksum = 0.0;       // sum of output values, 0 when not computed
 };
 
-// Runs a dense INT8 matmul (M=N=K=size) on each device and reports the
-// achieved TOPS next to the INT8 peak the device reports via DEVICE_GOPS.
+// Runs a dense INT8 matmul (M=N=K=size) for every device/size pair and
+// reports the achieved TOPS next to the INT8 peak the device reports via
+// DEVICE_GOPS. Results are ordered device-major, then size.
 std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std::string>& devices,
-                                                          std::uint64_t size,
+                                                          const std::vector<std::uint64_t>& sizes,
                                                           std::size_t iterations,
                                                           std::size_t warmupIterations);
 

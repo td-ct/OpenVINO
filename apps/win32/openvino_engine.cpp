@@ -295,6 +295,7 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
                                          std::size_t iterations, std::size_t warmupIterations) {
     SyntheticPeakResult result;
     result.device = device;
+    result.size = size;
     result.executionNote = graphNote;
     try {
         ov::AnyMap configuration;
@@ -361,11 +362,16 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
 }
 
 std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std::string>& devices,
-                                                          std::uint64_t size,
+                                                          const std::vector<std::uint64_t>& sizes,
                                                           std::size_t iterations,
                                                           std::size_t warmupIterations) {
-    if (size < 64 || size > 8192) {
-        throw std::invalid_argument("Synthetic matrix size must be between 64 and 8192");
+    if (sizes.empty()) {
+        throw std::invalid_argument("Synthetic benchmark requires at least one matrix size");
+    }
+    for (const auto size : sizes) {
+        if (size < 64 || size > 8192) {
+            throw std::invalid_argument("Synthetic matrix size must be between 64 and 8192");
+        }
     }
     if (iterations == 0) {
         throw std::invalid_argument("Synthetic benchmark iterations must be greater than zero");
@@ -373,34 +379,33 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
     if (devices.empty()) {
         throw std::invalid_argument("Synthetic benchmark requires at least one device");
     }
-    std::vector<SyntheticModelStorage> storages;
-    storages.emplace_back();
-    const auto plainModel = buildPlainInt8MatmulModel(size, storages.back());
-    std::shared_ptr<ov::Model> quantizedModel;
     ov::Core core;
     std::vector<SyntheticPeakResult> results;
-    results.reserve(devices.size());
+    results.reserve(devices.size() * sizes.size());
     for (const auto& device : devices) {
-        auto result = runSyntheticOnDevice(core, plainModel, device, "graph: dense i8 matmul",
-                                           size, iterations, warmupIterations);
-        if (!result.success) {
-            // Fallback for plugins that reject plain i8 MatMul operands.
-            if (!quantizedModel) {
-                storages.emplace_back();
-                quantizedModel = buildQuantizedMatmulModel(size, storages.back());
-            }
-            auto fallback = runSyntheticOnDevice(core, quantizedModel, device,
-                                                 "graph: FQ-annotated fallback (i8 operands rejected)",
-                                                 size, iterations, warmupIterations);
-            if (fallback.success) {
+        for (const auto size : sizes) {
+            // Storage must outlive compilation and inference of this run.
+            SyntheticModelStorage plainStorage;
+            const auto plainModel = buildPlainInt8MatmulModel(size, plainStorage);
+            auto result = runSyntheticOnDevice(core, plainModel, device, "graph: dense i8 matmul",
+                                               size, iterations, warmupIterations);
+            if (!result.success) {
+                // Fallback for plugins that reject plain i8 MatMul operands.
+                SyntheticModelStorage quantizedStorage;
+                const auto quantizedModel = buildQuantizedMatmulModel(size, quantizedStorage);
+                auto fallback = runSyntheticOnDevice(core, quantizedModel, device,
+                                                     "graph: FQ-annotated fallback (i8 operands rejected)",
+                                                     size, iterations, warmupIterations);
+                if (fallback.success) {
+                    results.push_back(std::move(fallback));
+                    continue;
+                }
+                fallback.error = result.error + " | fallback also failed: " + fallback.error;
                 results.push_back(std::move(fallback));
                 continue;
             }
-            fallback.error = result.error + " | fallback also failed: " + fallback.error;
-            results.push_back(std::move(fallback));
-            continue;
+            results.push_back(std::move(result));
         }
-        results.push_back(std::move(result));
     }
     return results;
 }

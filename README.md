@@ -16,7 +16,7 @@ Native C++20-Anwendung für OpenVINO-Bildbenchmarks auf CPU, GPU und NPU. Die Ap
 - NPU-Hintergrundmodus mit niedriger Prozesspriorität, Efficiency-/Latency-Einstellung, deaktiviertem Turbo und optionaler Pause
 - Ergebnisanzeige sowie JSON- und CSV-Export
 - Peak-TOPS pro Gerät im Systemcheck (aus `DEVICE_GOPS`) und erreichte TOPS im Benchmark über `--flops` bzw. `gflops` in `config/models.json`
-- Synthetischer INT8-Peak-Test (`--synthetic`, Menü `9`): dichte Matmul gegen den Geräte-Peak, mit automatischer Graph-Anpassung pro Plugin
+- Synthetischer INT8-Peak-Test (`--synthetic`, Menü `9`): standardmäßig Größen-Sweep über 512–4096 mit BEST-Zeile pro Gerät, dichte Matmul gegen den Geräte-Peak, mit automatischer Graph-Anpassung pro Plugin
 
 ## Wichtiger Status
 

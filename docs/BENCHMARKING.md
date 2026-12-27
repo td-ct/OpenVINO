@@ -59,11 +59,13 @@ Daraus folgt keine garantierte minimale Leistungsaufnahme. Für Energievergleich
 
 ## Synthetischer INT8-Peak-Test
 
-`--synthetic` (Menü `9`) misst dichte Matrixmultiplikation ohne Modelldatei: M=N=K=`--size` (Standard 4096, zulässig 64–8192), eine Inferenz entspricht 2·M·N·K FLOP. Die App baut den Graphen zur Laufzeit über die OpenVINO-Opset-API, füllt die Eingabe einmal vor der Messung und misst nur die Inferenzen im Throughput-Modus.
+`--synthetic` (Menü `9`) misst dichte Matrixmultiplikation ohne Modelldatei: M=N=K, eine Inferenz entspricht 2·M·N·K FLOP. Die App baut den Graphen zur Laufzeit über die OpenVINO-Opset-API, füllt die Eingabe einmal vor der Messung und misst nur die Inferenzen im Throughput-Modus.
 
+- **Standard ist ein Größen-Sweep** über 512, 1000, 1024, 2048 und 4096 pro Gerät; 1000 ist eine bewusst nicht-aligned Referenz (kein Vielfaches von 32), um Kantenverluste gegen die aligned Größe 1024 sichtbar zu machen. Pro Gerät folgt eine BEST-Zeile mit der größten erreichten TOPS und Auslastung. `--size N` misst stattdessen eine einzelne Größe, `--sweep` erzwingt die Leiter explizit. Zulässig sind 64–8192.
 - Erreichte TOPS = 2·M·N·K · FPS / 10¹², daneben der INT8-Peak aus `DEVICE_GOPS` und die Auslastung in Prozent.
-- Graph-Auswahl pro Gerät: zuerst dichte Matmul mit reinen i8-Operanden; lehnt das Plugin diese ab (NPU/VPUX-Compiler), fällt die App automatisch auf einen FakeQuantize-annotierten FP32-Graphen zurück. Die verwendete Variante steht in jeder Ergebniszeile (`graph: ...`).
+- Graph-Auswahl pro Gerät und Größe: zuerst dichte Matmul mit reinen i8-Operanden; lehnt das Plugin diese ab (NPU/VPUX-Compiler), fällt die App automatisch auf einen FakeQuantize-annotierten FP32-Graphen zurück. Die verwendete Variante steht in jeder Ergebniszeile (`graph: ...`).
 - Die Checksumme (Summe der Ausgabewerte) ist eine Plausibilitätskontrolle, dass tatsächlich gerechnet wurde.
+- **Messunsicherheit:** Einzelwerte schwanken zwischen Läufen deutlich (Taktzustand, Auslastung des Systems). Der Sweep zeigt das Profil über Größen, ersetzt aber keine wiederholten Messungen mit mehr Iterationen.
 
 Verifiziert auf Core Ultra 7 355 mit OpenVINO 2026.3.1:
 

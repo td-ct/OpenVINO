@@ -113,6 +113,7 @@ struct Settings {
     double flopsGflops = 0.0;
     std::uint64_t syntheticSize = 4096;
     std::string syntheticDevice = "all";
+    bool syntheticSweep = true;
     bool background = false;
     bool imageSelected = false;
     std::chrono::milliseconds backgroundDelay{0};
@@ -198,7 +199,11 @@ private:
             else if (argument == "--iterations") settings_.iterations = parseSize(requireValue(arguments, i));
             else if (argument == "--warmup") settings_.warmupIterations = parseSize(requireValue(arguments, i), true);
             else if (argument == "--flops") settings_.flopsGflops = parsePositiveDouble(requireValue(arguments, i));
-            else if (argument == "--size") settings_.syntheticSize = parseSize(requireValue(arguments, i));
+            else if (argument == "--size") {
+                settings_.syntheticSize = parseSize(requireValue(arguments, i));
+                settings_.syntheticSweep = false;
+            }
+            else if (argument == "--sweep") settings_.syntheticSweep = true;
             else if (argument == "--device") settings_.syntheticDevice = requireValue(arguments, i);
             else if (argument == "--background") settings_.background = true;
             else if (argument == "--background-delay-ms") {
@@ -610,21 +615,54 @@ private:
         if (devices.empty()) {
             throw std::runtime_error("No OpenVINO devices available");
         }
-        const double size = static_cast<double>(settings_.syntheticSize);
+        // Size ladder with a non-aligned reference (1000) to expose edge losses
+        // against the aligned neighbour 1024.
+        const std::vector<std::uint64_t> sweepSizes{512, 1000, 1024, 2048, 4096};
+        const std::vector<std::uint64_t> sizes = settings_.syntheticSweep
+            ? sweepSizes
+            : std::vector<std::uint64_t>{settings_.syntheticSize};
         std::cout << std::fixed << std::setprecision(2);
-        std::cout << "Synthetic dense INT8 matmul: M=N=K=" << settings_.syntheticSize << " ("
-                  << 2.0 * size * size * size / 1e9 << " GFLOP per inference) | iterations: "
-                  << settings_.iterations << " | warmup: " << settings_.warmupIterations << '\n';
-        const auto results = win::runSyntheticInt8PeakTest(devices, settings_.syntheticSize,
+        if (settings_.syntheticSweep) {
+            std::cout << "Synthetic dense INT8 matmul sweep | sizes: ";
+            for (std::size_t i = 0; i < sizes.size(); ++i) {
+                std::cout << (i == 0 ? "" : ", ") << sizes[i];
+            }
+            std::cout << " (1000 = non-aligned reference)";
+        } else {
+            const double size = static_cast<double>(settings_.syntheticSize);
+            std::cout << "Synthetic dense INT8 matmul: M=N=K=" << settings_.syntheticSize << " ("
+                      << 2.0 * size * size * size / 1e9 << " GFLOP per inference)";
+        }
+        std::cout << " | iterations: " << settings_.iterations
+                  << " | warmup: " << settings_.warmupIterations << '\n';
+        const auto results = win::runSyntheticInt8PeakTest(devices, sizes,
                                                            settings_.iterations, settings_.warmupIterations);
+        std::string currentDevice;
+        const win::SyntheticPeakResult* best = nullptr;
+        const auto flushBest = [&]() {
+            if (best != nullptr) {
+                std::cout << "     BEST size " << best->size << ": " << best->achievedTops << " TOPS";
+                if (best->peakInt8Tops > 0.0) {
+                    std::cout << " (" << best->achievedTops / best->peakInt8Tops * 100.0
+                              << "% of peak INT8 " << best->peakInt8Tops << " TOPS)";
+                }
+                std::cout << " | " << best->executionNote << '\n';
+                best = nullptr;
+            }
+        };
         for (const auto& result : results) {
-            std::cout << (result.success ? "OK   " : "FAIL ") << result.device << '\n';
+            if (result.device != currentDevice) {
+                flushBest();
+                currentDevice = result.device;
+                std::cout << currentDevice << '\n';
+            }
             if (!result.success) {
-                std::cout << "     " << result.error << '\n';
+                std::cout << "     FAIL size " << result.size << ": " << result.error << '\n';
                 continue;
             }
-            std::cout << "     compile " << result.compileMs << " ms | mean " << result.meanMs
-                      << " ms | " << result.throughputFps << " FPS | " << result.achievedTops << " TOPS";
+            std::cout << "     size " << result.size << " | compile " << result.compileMs << " ms | mean "
+                      << result.meanMs << " ms | " << result.throughputFps << " FPS | "
+                      << result.achievedTops << " TOPS";
             if (result.peakInt8Tops > 0.0) {
                 std::cout << " | peak INT8 " << result.peakInt8Tops << " TOPS ("
                           << result.achievedTops / result.peakInt8Tops * 100.0 << "%)";
@@ -636,6 +674,12 @@ private:
                 std::cout << " | " << result.executionNote;
             }
             std::cout << '\n';
+            if (settings_.syntheticSweep && (best == nullptr || result.achievedTops > best->achievedTops)) {
+                best = &result;
+            }
+        }
+        if (settings_.syntheticSweep) {
+            flushBest();
         }
     }
 
@@ -650,7 +694,7 @@ private:
                          "[6] Set iterations and warmup\n"
                          "[7] Install dependency or open driver page\n"
                          "[8] Toggle NPU background mode and delay\n"
-                         "[9] Synthetic INT8 peak test (dense matmul)\n"
+                         "[9] Synthetic INT8 peak test (Sweep oder Einzelgröße)\n"
                          "[B] Start benchmark\n"
                          "[U] Open Windows Update\n"
                          "[Q] Quit\n"
@@ -704,11 +748,19 @@ private:
                     }
                     std::cout << "NPU background mode: " << (settings_.background ? "on" : "off") << '\n';
                 } else if (command == "9") {
-                    std::cout << "Matrix size M=N=K [" << settings_.syntheticSize << "]: " << std::flush;
-                    std::string value;
-                    std::getline(std::cin, value);
-                    if (!value.empty()) {
-                        settings_.syntheticSize = parseSize(value);
+                    std::cout << "[S] Sweep (Größenleiter, Standard) oder [E] Einzelgröße [S]: " << std::flush;
+                    std::string choice;
+                    std::getline(std::cin, choice);
+                    if (choice == "e" || choice == "E") {
+                        settings_.syntheticSweep = false;
+                        std::cout << "Matrix size M=N=K [" << settings_.syntheticSize << "]: " << std::flush;
+                        std::string value;
+                        std::getline(std::cin, value);
+                        if (!value.empty()) {
+                            settings_.syntheticSize = parseSize(value);
+                        }
+                    } else {
+                        settings_.syntheticSweep = true;
                     }
                     runSynthetic();
                 } else if (command == "b" || command == "B") runBenchmark();
@@ -731,7 +783,7 @@ private:
                      "              [--image path] [--iterations 20] [--warmup 3]\n"
                      "              [--flops <gflops>] [--background] [--background-delay-ms 10]\n"
                      "              [--output prefix]\n"
-                     "  --synthetic [--size 4096] [--device all|CPU|GPU|NPU]\n"
+                     "  --synthetic [--sweep] [--size 4096] [--device all|CPU|GPU|NPU]\n"
                      "              [--iterations 20] [--warmup 3]\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
@@ -739,8 +791,11 @@ private:
                      "                 matching Debug/Release directories are registered)\n"
                      "--flops overrides the per-model GFLOPs from config/models.json and adds\n"
                      "achieved TOPS (GFLOPs x FPS / 1000) to each benchmark result.\n"
-                     "--synthetic runs a dense INT8 matmul (M=N=K=size) per device and compares\n"
+                     "--synthetic runs a dense INT8 matmul per device and compares\n"
                      "the achieved TOPS with the INT8 peak the device reports (DEVICE_GOPS).\n"
+                     "Default is a size sweep (512, 1000, 1024, 2048, 4096; 1000 is a\n"
+                     "non-aligned reference) with a BEST line per device; --size N runs\n"
+                     "a single matrix size, --sweep forces the ladder explicitly.\n"
                      "Without a command the interactive menu starts. B starts the benchmark.\n";
     }
 };
