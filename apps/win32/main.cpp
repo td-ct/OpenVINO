@@ -9,7 +9,8 @@
 #include <vector>
 
 int wmain(int argc, wchar_t** argv) {
-    SetConsoleCP(CP_UTF8);
+    // Keep the input code page unchanged: CP_UTF8 input breaks keyboard
+    // input in the legacy console host. Menu commands are ASCII-only.
     SetConsoleOutputCP(CP_UTF8);
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(comResult) && comResult != RPC_E_CHANGED_MODE) {

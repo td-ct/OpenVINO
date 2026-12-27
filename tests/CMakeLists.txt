@@ -5,12 +5,13 @@ target_compile_definitions(ovwb_tests PRIVATE OVWB_SOURCE_DIR="${CMAKE_SOURCE_DI
 
 if(WIN32)
     target_sources(ovwb_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/apps/win32/hardware.cpp
         ${CMAKE_SOURCE_DIR}/apps/win32/process.cpp
         ${CMAKE_SOURCE_DIR}/apps/win32/text.cpp
         ${CMAKE_SOURCE_DIR}/apps/win32/wic_image.cpp
     )
     target_include_directories(ovwb_tests PRIVATE ${CMAKE_SOURCE_DIR}/apps/win32)
-    target_link_libraries(ovwb_tests PRIVATE advapi32 shell32 windowscodecs ole32)
+    target_link_libraries(ovwb_tests PRIVATE advapi32 dxgi setupapi shell32 windowscodecs ole32)
 endif()
 
 if(MSVC)

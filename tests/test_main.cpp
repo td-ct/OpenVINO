@@ -500,6 +500,17 @@ void testWin32ImageDecoding() {
     checkThrows([&] { (void)ovwb::win::decodeImageFile(directory / "missing.bmp"); });
     std::filesystem::remove_all(directory);
 }
+
+void testWin32HardwareInfo() {
+    ComApartment com;
+    CHECK(SUCCEEDED(com.result));
+    const ovwb::win::HardwareInfo info = ovwb::win::queryHardwareInfo();
+    CHECK(!info.cpuName.empty());
+    CHECK(info.logicalProcessors > 0);
+    CHECK(info.physicalCores > 0);
+    CHECK(info.physicalCores <= info.logicalProcessors);
+    CHECK(!info.caches.empty());
+}
 #endif
 
 }
@@ -527,6 +538,7 @@ int main() {
         {"win32 run process", testWin32RunProcess},
         {"win32 dependency detection", testWin32DependencyDetection},
         {"win32 image decoding", testWin32ImageDecoding},
+        {"win32 hardware info", testWin32HardwareInfo},
 #endif
     };
     int failures = 0;

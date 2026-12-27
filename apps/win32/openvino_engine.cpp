@@ -93,4 +93,43 @@ std::string openVinoRuntimeVersion() {
     return output.str();
 }
 
+std::vector<std::string> openVinoDeviceDetails(const std::string& device) {
+    // String-based property access plus Any::print: both are exported DLL
+    // functions, so no inline header code with OPENVINO_THROW is instantiated
+    // here (its data-symbol imports would break /DELAYLOAD linking).
+    std::vector<std::string> lines;
+    ov::Core core;
+    const auto add = [&lines, &core, &device](const std::string& label, const char* propertyName) {
+        try {
+            std::ostringstream out;
+            core.get_property(device, propertyName).print(out);
+            if (!out.str().empty()) {
+                lines.push_back(label + ": " + out.str());
+            }
+        } catch (const std::exception&) {
+            // Property not supported by this device or plugin.
+        }
+    };
+    add("full name", "FULL_DEVICE_NAME");
+    add("type", "DEVICE_TYPE");
+    add("capabilities", "OPTIMIZATION_CAPABILITIES");
+    add("GOPS", "DEVICE_GOPS");
+    add("PCI", "DEVICE_PCI_INFO");
+    add("thermal (C)", "DEVICE_THERMAL");
+    if (device == "GPU") {
+        add("execution units", "GPU_EXECUTION_UNITS_COUNT");
+        add("uarch", "GPU_UARCH_VERSION");
+        add("total memory (bytes)", "GPU_DEVICE_TOTAL_MEM_SIZE");
+        add("cacheline size (bytes)", "GPU_CACHELINE_SIZE");
+    }
+    if (device == "NPU") {
+        add("platform", "NPU_PLATFORM");
+        add("driver version", "NPU_DRIVER_VERSION");
+        add("compiler version", "NPU_COMPILER_VERSION");
+        add("max tiles", "NPU_MAX_TILES");
+        add("total memory (bytes)", "NPU_DEVICE_TOTAL_MEM_SIZE");
+    }
+    return lines;
+}
+
 }

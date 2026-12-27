@@ -1,7 +1,10 @@
 #include "platform.hpp"
+#include "text.hpp"
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cctype>
 #include <stdexcept>
 #include <vector>
 
@@ -18,6 +21,22 @@ std::string runtimeDllName() {
 #else
     return "openvino.dll";
 #endif
+}
+
+std::string otherRuntimeConfigName() {
+#ifdef _DEBUG
+    return "Release";
+#else
+    return "Debug";
+#endif
+}
+
+bool equalsInsensitive(const std::string& left, const std::string& right) {
+    return left.size() == right.size() &&
+           std::equal(left.begin(), left.end(), right.begin(), [](char a, char b) {
+               return std::tolower(static_cast<unsigned char>(a)) ==
+                      std::tolower(static_cast<unsigned char>(b));
+           });
 }
 
 }
@@ -45,8 +64,17 @@ void configureOpenVinoRuntime(const std::filesystem::path& runtimeRoot) {
         directoryCookies.push_back(cookie);
     };
     addDirectory(runtimeRoot);
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(runtimeRoot)) {
+    const std::string otherConfig = otherRuntimeConfigName();
+    for (auto it = std::filesystem::recursive_directory_iterator(runtimeRoot);
+         it != std::filesystem::recursive_directory_iterator(); ++it) {
+        const auto& entry = *it;
         if (entry.is_directory()) {
+            if (equalsInsensitive(entry.path().filename().string(), otherConfig)) {
+                // Skip the opposite build config entirely so same-named DLLs
+                // (e.g. the NPU compiler) cannot resolve to the wrong binary.
+                it.disable_recursion_pending();
+                continue;
+            }
             addDirectory(entry.path());
         } else if (entry.path().filename() == dllName) {
             openVinoDll = entry.path();
@@ -62,6 +90,21 @@ void configureOpenVinoRuntime(const std::filesystem::path& runtimeRoot) {
         throw std::runtime_error("LoadLibraryEx(" + dllName + ") failed with error " + std::to_string(GetLastError()));
     }
     loadedRoot = runtimeRoot;
+}
+
+bool openVinoRuntimeAvailable() {
+    if (runtimeModule) {
+        return true;
+    }
+    // Probe with the same search semantics the delay-load helper uses, so a
+    // missing runtime produces a clean error instead of an unhandled
+    // delay-load SEH exception that no catch block can intercept.
+    const HMODULE probe = LoadLibraryW(utf8ToWide(runtimeDllName()).c_str());
+    if (!probe) {
+        return false;
+    }
+    FreeLibrary(probe);
+    return true;
 }
 
 }

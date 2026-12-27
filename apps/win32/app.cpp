@@ -11,10 +11,12 @@
 #include <array>
 #include <chrono>
 #include <cctype>
+#include <cstdint>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -73,6 +75,20 @@ std::string fileNameFromUrl(const std::string& url) {
     return name;
 }
 
+std::string formatBytes(std::uint64_t bytes) {
+    std::ostringstream out;
+    if (bytes >= 1024ull * 1024 * 1024) {
+        out << std::fixed << std::setprecision(1) << static_cast<double>(bytes) / (1024.0 * 1024 * 1024) << " GB";
+    } else if (bytes >= 1024 * 1024) {
+        out << std::fixed << std::setprecision(1) << static_cast<double>(bytes) / (1024.0 * 1024) << " MB";
+    } else if (bytes >= 1024) {
+        out << bytes / 1024 << " KB";
+    } else {
+        out << bytes << " B";
+    }
+    return out.str();
+}
+
 struct Settings {
     std::string command = "interactive";
     std::string modelSelection = "all";
@@ -80,6 +96,7 @@ struct Settings {
     std::string dependencyId;
     std::filesystem::path resourceRoot;
     std::filesystem::path dataRoot;
+    std::filesystem::path runtimeRoot;
     std::filesystem::path imagePath;
     std::filesystem::path outputPrefix;
     std::size_t iterations = 20;
@@ -157,6 +174,7 @@ private:
                 settings_.dependencyId = requireValue(arguments, i);
             } else if (argument == "--resource-root") settings_.resourceRoot = pathFromUtf8(requireValue(arguments, i));
             else if (argument == "--data-root") settings_.dataRoot = pathFromUtf8(requireValue(arguments, i));
+            else if (argument == "--runtime-root") settings_.runtimeRoot = pathFromUtf8(requireValue(arguments, i));
             else if (argument == "--image") {
                 settings_.imagePath = pathFromUtf8(requireValue(arguments, i));
                 settings_.imageSelected = true;
@@ -237,22 +255,31 @@ private:
     std::unique_ptr<IInferenceEngine> ensureEngine() const {
         std::string expectedVersion;
         std::string key = "system";
-        const auto& archive = findDependency("openvino-runtime-archive");
-        if (std::filesystem::exists(archive.detectionPath)) {
-            win::configureOpenVinoRuntime(archive.targetPath);
-            expectedVersion = archive.version;
-            key = "archive:" + archive.targetPath.string();
+        if (!settings_.runtimeRoot.empty()) {
+            win::configureOpenVinoRuntime(settings_.runtimeRoot);
+            key = "root:" + settings_.runtimeRoot.string();
         } else {
-            const auto& winget = findDependency("openvino-runtime-winget");
-            const auto location = win::findWingetRuntime(winget);
-            if (location) {
-                win::configureOpenVinoRuntime(*location);
-                expectedVersion = winget.version;
-                key = "winget:" + location->string();
+            const auto& archive = findDependency("openvino-runtime-archive");
+            if (std::filesystem::exists(archive.detectionPath)) {
+                win::configureOpenVinoRuntime(archive.targetPath);
+                expectedVersion = archive.version;
+                key = "archive:" + archive.targetPath.string();
+            } else {
+                const auto& winget = findDependency("openvino-runtime-winget");
+                const auto location = win::findWingetRuntime(winget);
+                if (location) {
+                    win::configureOpenVinoRuntime(*location);
+                    expectedVersion = winget.version;
+                    key = "winget:" + location->string();
+                }
             }
         }
         if (!runtimeKey_.empty() && runtimeKey_ != key) {
             throw std::runtime_error("Runtime change requires an application restart");
+        }
+        if (key == "system" && !win::openVinoRuntimeAvailable()) {
+            throw std::runtime_error("No OpenVINO runtime found. Download it with menu option 2 "
+                                     "or install the WinGet package Intel.OpenVINOToolkit.");
         }
         auto engine = win::createOpenVinoEngine();
         if (!expectedVersion.empty()) {
@@ -269,6 +296,9 @@ private:
     void systemCheck() const {
         std::cout << "Resource root: " << settings_.resourceRoot << '\n';
         std::cout << "Data root: " << settings_.dataRoot << '\n';
+        if (!settings_.runtimeRoot.empty()) {
+            std::cout << "Runtime root: " << settings_.runtimeRoot << '\n';
+        }
         std::vector<std::string> devices;
         try {
             auto engine = ensureEngine();
@@ -279,6 +309,72 @@ private:
             std::cout << '\n';
         } catch (const std::exception& error) {
             std::cout << "OpenVINO is not ready: " << error.what() << '\n';
+        }
+        const win::HardwareInfo hardware = win::queryHardwareInfo();
+        std::cout << "Hardware:\n";
+        std::cout << "  CPU: " << (hardware.cpuName.empty() ? "unknown" : hardware.cpuName);
+        if (!hardware.cpuVendor.empty()) {
+            std::cout << " [" << hardware.cpuVendor << "]";
+        }
+        std::cout << '\n';
+        std::cout << "    cores: " << hardware.physicalCores << " physical / " << hardware.logicalProcessors << " logical";
+        if (hardware.efficiencyClasses.size() > 1) {
+            std::cout << " (efficiency classes:";
+            for (const auto& [role, count] : hardware.efficiencyClasses) {
+                std::cout << " " << role << "=" << count;
+            }
+            std::cout << ")";
+        }
+        std::cout << '\n';
+        if (hardware.approxMHz > 0) {
+            std::cout << "    clock: approx. " << hardware.approxMHz << " MHz (max)\n";
+        }
+        for (const auto& cache : hardware.caches) {
+            std::cout << "    cache L" << cache.level << " " << cache.type << ": " << formatBytes(cache.sizeBytes);
+            if (cache.instances > 1) {
+                std::cout << " x" << cache.instances;
+            }
+            std::cout << '\n';
+        }
+        if (hardware.gpus.empty()) {
+            std::cout << "  GPU: none detected\n";
+        }
+        for (const auto& gpu : hardware.gpus) {
+            std::cout << "  GPU: " << gpu.name << " [vendor 0x" << std::hex << gpu.vendorId << ", device 0x"
+                      << gpu.deviceId << std::dec << "]\n";
+            std::cout << "    memory: " << formatBytes(gpu.dedicatedVideoMemory) << " dedicated, "
+                      << formatBytes(gpu.sharedSystemMemory) << " shared\n";
+        }
+        std::cout << "  NPU: ";
+        if (!hardware.npuNames.empty()) {
+            for (std::size_t i = 0; i < hardware.npuNames.size(); ++i) {
+                if (i > 0) std::cout << ", ";
+                std::cout << hardware.npuNames[i];
+            }
+            if (!hardware.npuHardwareIds.empty()) {
+                std::cout << " [" << hardware.npuHardwareIds.front() << "]";
+            }
+        } else if (std::find(devices.begin(), devices.end(), "NPU") != devices.end()) {
+            std::cout << "detected by OpenVINO (driver active)";
+        } else {
+            std::cout << "not found";
+        }
+        std::cout << '\n';
+        for (const auto& device : devices) {
+            std::vector<std::string> details;
+            try {
+                details = win::openVinoDeviceDetails(device);
+            } catch (const std::exception& error) {
+                std::cout << "  " << device << " (OpenVINO) details unavailable: " << error.what() << '\n';
+                continue;
+            }
+            if (details.empty()) {
+                continue;
+            }
+            std::cout << "  " << device << " (OpenVINO):\n";
+            for (const auto& line : details) {
+                std::cout << "    " << line << '\n';
+            }
         }
         for (const auto& dependency : dependencies_) {
             bool detected = false;
@@ -559,6 +655,8 @@ private:
                      "              [--background] [--background-delay-ms 10] [--output prefix]\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
+                     "                 --runtime-root <dir> (OpenVINO toolkit root; only the\n"
+                     "                 matching Debug/Release directories are registered)\n"
                      "Without a command the interactive menu starts. B starts the benchmark.\n";
     }
 };

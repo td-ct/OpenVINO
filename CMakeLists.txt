@@ -41,6 +41,7 @@ if(WIN32 AND OVWB_WITH_OPENVINO)
     add_executable(OpenVINOWorkbench
         apps/win32/app.cpp
         apps/win32/file_dialog.cpp
+        apps/win32/hardware.cpp
         apps/win32/main.cpp
         apps/win32/openvino_engine.cpp
         apps/win32/process.cpp
@@ -59,6 +60,8 @@ if(WIN32 AND OVWB_WITH_OPENVINO)
         wintrust
         crypt32
         advapi32
+        dxgi
+        setupapi
         uuid
         windowscodecs
         comdlg32
