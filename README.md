@@ -18,6 +18,7 @@ Native C++20-Anwendung für OpenVINO-Bildbenchmarks auf CPU, GPU und NPU. Die Ap
 - Peak-TOPS pro Gerät im Systemcheck (aus `DEVICE_GOPS`) und erreichte TOPS im Benchmark über `--flops` bzw. `gflops` in `config/models.json`
 - Getrennte Einstiege: Bild-Benchmark über `--image-benchmark`/Menü `B`, synthetischer Benchmark über `--synthetic-benchmark`/Menü `S` (alte CLI-Aliase `--benchmark` und `--synthetic` bleiben gültig); Menü `9`/`L` konfiguriert nur noch Synthetic-Optionen
 - Synthetischer INT8-Peak-Test mit optionalem MatMul-Turm (`--layers`), asynchronen Requests (`--requests auto|N`), Performance-Hints/NPU-Tiles und Standard- oder Full-Sweep; Plain-i8, FQ und profilierte INT8-Ausführung werden ausdrücklich unterschieden
+- Synthetic-Profile `manual`/`peak`/`decode` (`--profile`, Menü `L`), AC-/Power-Preflight und Speicherlimit (`--memory-limit-mb`, Standard 4096 MiB, `0` = unbegrenzt) sowie vollständige Ausgabe der effektiven Parameter vor und nach dem Lauf
 - Import eines statischen NNCF-quantisierten OpenVINO-IR (`--synthetic-ir`, `--ir-shape MxKxN`) für echte NPU-Precision-Messungen, mit Task-Profil-Nachweis der DPU-Eingangsprecision und ohne Python zur Laufzeit
 - NPU-Turbo-Steuerung (`--turbo on|off`) und Windows-Energieschema-Anzeige/-Wechsel (`--power-scheme`, Menü `P`) sowie temporärer Power-Boost mit automatischem Restore (`--boost-power`, Menü `T`) für Maximalleistungs-Messungen
 
@@ -34,7 +35,7 @@ OpenVINOWorkbench.exe --download-models --model all
 OpenVINOWorkbench.exe --image-benchmark --model all --matrix recommended --iterations 20 --warmup 3
 ```
 
-Ohne Kommandozeilenargumente startet das interaktive Menü. Dort startet `B` den Bild-Benchmark und `S` den synthetischen Benchmark; `9` und `L` verändern nur die Synthetic-Optionen. `3` wählt das Standardbild oder ein eigenes Bild und `8` schaltet den NPU-Hintergrundmodus um.
+Ohne Kommandozeilenargumente startet das interaktive Menü. Dort startet `B` den Bild-Benchmark und `S` den synthetischen Benchmark; `9` und `L` verändern nur die Synthetic-Optionen. `3` wählt das Standardbild oder ein eigenes Bild und `N` zeigt/schaltet NPU-Hintergrundmodus und Turbo (`on`/`off`) um.
 
 Ein eigener Bildlauf auf ausschließlich der NPU:
 

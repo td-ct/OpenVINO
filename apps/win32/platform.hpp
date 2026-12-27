@@ -52,6 +52,7 @@ std::vector<std::string> openVinoDeviceDetails(const std::string& device);
 
 // Windows power scheme (system-wide setting, changed only on explicit request).
 std::string activePowerScheme();
+std::string powerSource();  // "AC" | "battery" | "unknown"
 bool setActivePowerScheme(const std::string& scheme);  // "high-performance" | "balanced" | "power-saver"
 std::string activePowerSchemeGuid();
 bool setActivePowerSchemeGuid(const std::string& guidText);

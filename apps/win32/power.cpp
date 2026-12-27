@@ -71,6 +71,20 @@ std::string activePowerScheme() {
     return name;
 }
 
+std::string powerSource() {
+    SYSTEM_POWER_STATUS status{};
+    if (!GetSystemPowerStatus(&status)) {
+        return "unknown";
+    }
+    if (status.ACLineStatus == 1) {
+        return "AC";
+    }
+    if (status.ACLineStatus == 0) {
+        return "battery";
+    }
+    return "unknown";
+}
+
 bool setActivePowerScheme(const std::string& scheme) {
     const GUID* guid = nullptr;
     if (scheme == "high-performance" || scheme == "hoechstleistung") {

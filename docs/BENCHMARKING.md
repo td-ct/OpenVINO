@@ -71,6 +71,10 @@ Daraus folgt keine garantierte minimale Leistungsaufnahme. Für Energievergleich
 | `--tiles N` | Setzt `NPU_TILES` nur bei NPU-Kompilaten. `-1`/Default überlässt die Tilung dem Plugin; der Systemcheck zeigt `NPU_MAX_TILES`. |
 | `--full-sweep` | Erweitert die Standardleiter `512, 1000, 1024, 2048, 4096` zu `1, 16, 64, 128, 256, 512, 768, 1000, 1024, 1536, 2048, 3072, 4096`. `1000` bleibt die nicht-aligned Referenz neben `1024`. |
 | `--size N` | Misst eine einzelne Größe statt einer Leiter; zulässig sind jetzt `1..8192`. |
+| `--profile manual|peak|decode` | `peak` wählt für generierte Türme `throughput`, automatische Requests, 50 Iterationen, 10 Warmup-Runden und vier Layer; `decode` wählt Größe 1, einen Layer/Request, `latency` und 100 Iterationen. Explizite CLI-Optionen haben Vorrang; importierte IRs behalten Shape und Layer-Zahl. |
+| `--memory-limit-mb N` | Bricht vor dem Kompilieren ab, wenn die konservative Graph-Speicherabschätzung das Limit übersteigt. Standard `4096` MiB, `0` = unbegrenzt. Plugin-/Runtime-Speicher ist zusätzlich. |
+
+Der Preflight zeigt Netzteil-/Batteriestatus und das effektive Windows-Energieschema. Bei Batteriebetrieb wird eine Warnung ausgegeben; das Schema wird nicht automatisch geändert. Die vollständigen effektiven Parameter erscheinen vor und nach dem Lauf, die tatsächlich aufgelöste Request-Zahl weiterhin pro Ergebniszeile.
 
 ### Importiertes NNCF-IR
 
@@ -90,7 +94,7 @@ Die Ausgabe enthält Layer- und Request-Zahl, den gemeldeten Optimalwert, Compil
 
 Für `N` Requests werden pro Runde `N` Inferenzen abgeschlossen; FPS und TOPS werden über alle Requests aggregiert. Die Geräte laufen bei `--device all` nacheinander im selben Prozess. Für das Reproduktionsprotokoll sind separate Aufrufe mit `--device CPU`, `--device GPU` und `--device NPU` zu verwenden. Netzteil, `--boost-power` (opt-in) und ausreichend Warmup/Iterationen (zum Beispiel `--warmup 10 --iterations 50`) sind für Maximalmessungen vorgesehen.
 
-**Speicher:** Ein Quadrat-Turm benötigt `L·size²` Gewichte pro Graph. Plain-i8 benötigt ein Byte pro Gewicht, der FQ-Graph vier Bytes pro Gewicht zusätzlich zu den Plugin-Kopien. Große Full-Sweep-Stufen mit `L=16` können daher mehrere GB benötigen; zuerst mit `--size 256` oder `--size 1024` und kleinerem `L` testen.
+**Speicher:** Ein Quadrat-Turm benötigt `L·size²` Gewichte pro Graph. Plain-i8 benötigt ein Byte pro Gewicht, der FQ-Graph vier Bytes pro Gewicht zusätzlich zu den Plugin-Kopien. Die App rechnet für generierte Graphen konservativ mit vier Bytes pro Gewicht und für importierte IRs mit XML-/BIN-Dateigröße; `--memory-limit-mb` verhindert damit grobe Überdimensionierungen vor dem Compile, ersetzt aber keine Betrachtung des gesamten Plugin-Bedarfs. Große Full-Sweep-Stufen mit `L=16` können daher mehrere GB benötigen; zuerst mit `--size 256` oder `--size 1024` und kleinerem `L` testen.
 
 ### Graph-Auswahl und Precisionsgrenzen
 
@@ -113,7 +117,7 @@ Das native Feature ersetzt nicht alle Werkzeuge aus dem externen Reproduktionspr
 
 Maximale TOPS setzen voraus, dass die Hardware auch im passenden Leistungszustand läuft. Die Hebel sind je Gerätegruppe unterschiedlich:
 
-- **NPU — über OpenVINO steuerbar:** Property `ov::intel_npu::turbo` (`NPU_TURBO`). Der synthetische Test setzt sie standardmäßig auf **on** (`--turbo off` deaktiviert). Die Property wird ausschließlich bei NPU-Kompilaten gesetzt — CPU/GPU-Plugins würden unbekannte Schlüssel ablehnen — und nur bei einer Fehlermeldung, die `NPU_TURBO`/`turbo` nennt, automatisch ohne den Schlüssel wiederholt. Andere Kompilierfehler werden nicht mehr als Turbo-Problem maskiert. Gemessen auf Core Ultra 7 355 bei 4096: Turbo an 6,80 TOPS, aus 5,67 TOPS (Einzelmessungen, Schwankung beachten). Der NPU-Hintergrundmodus (Menü `8`) setzt Turbo weiterhin gezielt auf **off**.
+- **NPU — über OpenVINO steuerbar:** Property `ov::intel_npu::turbo` (`NPU_TURBO`). Der synthetische Test setzt sie standardmäßig auf **on** (`--turbo off` deaktiviert). Die Property wird ausschließlich bei NPU-Kompilaten gesetzt — CPU/GPU-Plugins würden unbekannte Schlüssel ablehnen — und nur bei einer Fehlermeldung, die `NPU_TURBO`/`turbo` nennt, automatisch ohne den Schlüssel wiederholt. Andere Kompilierfehler werden nicht mehr als Turbo-Problem maskiert. Gemessen auf Core Ultra 7 355 bei 4096: Turbo an 6,80 TOPS, aus 5,67 TOPS (Einzelmessungen, Schwankung beachten). Der NPU-Hintergrundmodus (Menü `N`) zeigt den Turbo-Zustand und kann Turbo gezielt auf **off** setzen.
 - **Windows-Energieschema — systemweit, nicht über OpenVINO:** Der Systemcheck zeigt das aktive Schema mit Warnung, wenn es nicht „High performance" ist. Gewechselt wird mit Bestätigung über `--power-scheme high-performance|balanced|power-saver` oder Menü `P` (Windows-API `PowerSetActiveScheme`). CPU-Takt/Boost und GPU-Takte folgen diesem Schema; eine direkte Taktsteuerung von CPU oder GPU existiert weder in OpenVINO noch als saubere Windows-API.
 - **GPU-Pro-App-Präferenz:** „Hohe Leistung" für die Exe ist zusätzlich in Windows unter Einstellungen → System → Anzeige → Grafik manuell einstellbar (Registry-basiert, kein unterstützter Toggle).
 - **Temporärer Power-Boost (opt-in):** `--boost-power` bzw. Menü `T` speichert das aktive Schema GUID-exakt, schaltet für die Dauer des Laufs auf „High performance" und stellt danach automatisch wieder her — per RAII-Guard auch bei Exceptions und über einen Console-Ctrl-Handler bei Strg+C/Fenster-Schließen. Während des Laufs gilt das Schema systemweit (alle Programme, mehr Strom/Wärme). Der Boost ist standardmäßig **aus**.

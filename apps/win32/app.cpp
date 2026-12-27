@@ -175,6 +175,8 @@ struct Settings {
     bool syntheticCheckPrecision = true;
     std::array<std::uint64_t, 3> syntheticIrShape{0, 0, 0};  // M, K, N
     std::string syntheticDevice = "all";
+    std::string syntheticProfile = "manual";
+    std::uint64_t syntheticMemoryLimitMb = 4096;  // 0 = unlimited
     bool syntheticSweep = true;
     bool syntheticSweepSelected = false;  // explicit --sweep/--full-sweep or menu choice
     bool syntheticFullSweep = false;
@@ -189,6 +191,119 @@ struct Settings {
     bool imageSelected = false;
     std::chrono::milliseconds backgroundDelay{0};
 };
+
+struct SyntheticProfileOverrides {
+    bool size = false;
+    bool sweep = false;
+    bool layers = false;
+    bool requests = false;
+    bool hint = false;
+    bool iterations = false;
+    bool warmup = false;
+};
+
+std::string parseSyntheticProfile(const std::string& value) {
+    if (value == "manual" || value == "peak" || value == "decode") {
+        return value;
+    }
+    throw std::invalid_argument("Invalid synthetic profile (expected manual|peak|decode): " + value);
+}
+
+void applySyntheticProfile(Settings& settings, const SyntheticProfileOverrides& overrides) {
+    if (settings.syntheticProfile == "manual") {
+        return;
+    }
+    const bool generatedGraph = settings.syntheticIrPath.empty();
+    if (settings.syntheticProfile == "peak") {
+        if (!overrides.hint) settings.syntheticPerformanceHint = "throughput";
+        if (!overrides.requests) settings.syntheticRequests = 0;
+        if (!overrides.iterations) settings.iterations = 50;
+        if (!overrides.warmup) settings.warmupIterations = 10;
+        if (generatedGraph && !overrides.layers) settings.syntheticLayers = 4;
+        return;
+    }
+    if (generatedGraph && !overrides.size) settings.syntheticSize = 1;
+    if (generatedGraph && !overrides.layers) settings.syntheticLayers = 1;
+    if (generatedGraph && !overrides.sweep) {
+        settings.syntheticSweep = false;
+        settings.syntheticSweepSelected = false;
+        settings.syntheticFullSweep = false;
+    }
+    if (!overrides.requests) settings.syntheticRequests = 1;
+    if (!overrides.hint) settings.syntheticPerformanceHint = "latency";
+    if (!overrides.iterations) settings.iterations = 100;
+    if (!overrides.warmup) settings.warmupIterations = 10;
+}
+
+std::string formatByteEstimate(long double bytes) {
+    std::ostringstream out;
+    if (bytes >= 1024.0L * 1024.0L * 1024.0L) {
+        out << std::fixed << std::setprecision(1) << bytes / (1024.0L * 1024.0L * 1024.0L) << " GiB";
+    } else if (bytes >= 1024.0L * 1024.0L) {
+        out << std::fixed << std::setprecision(1) << bytes / (1024.0L * 1024.0L) << " MiB";
+    } else if (bytes >= 1024.0L) {
+        out << std::fixed << std::setprecision(1) << bytes / 1024.0L << " KiB";
+    } else {
+        out << static_cast<std::uint64_t>(bytes) << " B";
+    }
+    return out.str();
+}
+
+long double estimateSyntheticGraphBytes(const Settings& settings, std::uint64_t size) {
+    if (!settings.syntheticIrPath.empty()) {
+        long double total = 0.0L;
+        std::error_code error;
+        const auto xmlBytes = std::filesystem::file_size(settings.syntheticIrPath, error);
+        if (!error) {
+            total += static_cast<long double>(xmlBytes);
+        }
+        auto binPath = settings.syntheticIrPath;
+        binPath.replace_extension(".bin");
+        error.clear();
+        const auto binBytes = std::filesystem::file_size(binPath, error);
+        if (!error) {
+            total += static_cast<long double>(binBytes);
+        }
+        return total;
+    }
+    // Four bytes per weight is conservative for the plain-i8 CPU/GPU graph and
+    // matches the FP32 constants in the generated NPU FQ fallback graph.
+    return 4.0L * static_cast<long double>(size) * static_cast<long double>(size) *
+           static_cast<long double>(settings.syntheticLayers);
+}
+
+void preflightSynthetic(const Settings& settings, const std::vector<std::string>& devices,
+                        const std::vector<std::uint64_t>& sizes) {
+    const std::string source = win::powerSource();
+    std::cout << "Synthetic preflight | power source: " << source
+              << " | scheme: " << win::activePowerScheme()
+              << " | power boost: " << (settings.boostPower ? "on" : "off") << '\n';
+    if (source == "battery") {
+        std::cout << "  WARNING: running on battery; connect AC power for reproducible peak measurements\n";
+    }
+    if (settings.syntheticMemoryLimitMb == 0) {
+        std::cout << "  Graph storage limit: unlimited (plugin/runtime memory is additional)\n";
+        return;
+    }
+    const long double limitBytes = static_cast<long double>(settings.syntheticMemoryLimitMb) *
+                                   1024.0L * 1024.0L;
+    for (const auto& device : devices) {
+        for (const auto size : sizes) {
+            const long double estimated = estimateSyntheticGraphBytes(settings, size);
+            std::cout << "  " << device << " | size " << size << " | estimated graph storage "
+                      << formatByteEstimate(estimated) << " | limit "
+                      << formatByteEstimate(limitBytes) << '\n';
+            if (estimated > limitBytes) {
+                throw std::runtime_error(
+                    "Synthetic preflight rejected size " + std::to_string(size) + " on " + device +
+                    ": estimated graph storage " + formatByteEstimate(estimated) + " exceeds the " +
+                    formatByteEstimate(limitBytes) +
+                    " limit. Reduce --size/--layers or set --memory-limit-mb (0 = unlimited). "
+                    "Plugin and runtime memory are additional to this estimate.");
+            }
+        }
+    }
+}
 
 // Temporary system-wide power boost for a measurement run. Restores the
 // previous scheme on destruction (normal exit, exception) and via the
@@ -282,6 +397,7 @@ private:
     }
 
     void parseArguments(const std::vector<std::string>& arguments) {
+        SyntheticProfileOverrides profileOverrides;
         for (std::size_t i = 0; i < arguments.size(); ++i) {
             const auto& argument = arguments[i];
             if (argument == "--help" || argument == "-h") setCommand("help");
@@ -306,34 +422,52 @@ private:
                 settings_.imageSelected = true;
             } else if (argument == "--model") settings_.modelSelection = requireValue(arguments, i);
             else if (argument == "--matrix") settings_.matrix = requireValue(arguments, i);
-            else if (argument == "--iterations") settings_.iterations = parseSize(requireValue(arguments, i));
-            else if (argument == "--warmup") settings_.warmupIterations = parseSize(requireValue(arguments, i), true);
+            else if (argument == "--iterations") {
+                settings_.iterations = parseSize(requireValue(arguments, i));
+                profileOverrides.iterations = true;
+            }
+            else if (argument == "--warmup") {
+                settings_.warmupIterations = parseSize(requireValue(arguments, i), true);
+                profileOverrides.warmup = true;
+            }
             else if (argument == "--flops") settings_.flopsGflops = parsePositiveDouble(requireValue(arguments, i));
+            else if (argument == "--profile") settings_.syntheticProfile = parseSyntheticProfile(requireValue(arguments, i));
+            else if (argument == "--memory-limit-mb") {
+                settings_.syntheticMemoryLimitMb = parseSize(requireValue(arguments, i), true);
+            }
             else if (argument == "--size") {
                 settings_.syntheticSize = parseSize(requireValue(arguments, i));
                 settings_.syntheticSweep = false;
                 settings_.syntheticSweepSelected = false;
                 settings_.syntheticFullSweep = false;
+                profileOverrides.size = true;
+                profileOverrides.sweep = true;
             }
             else if (argument == "--sweep") {
                 settings_.syntheticSweep = true;
                 settings_.syntheticSweepSelected = true;
                 settings_.syntheticFullSweep = false;
+                profileOverrides.sweep = true;
             }
             else if (argument == "--full-sweep") {
                 settings_.syntheticSweep = true;
                 settings_.syntheticSweepSelected = true;
                 settings_.syntheticFullSweep = true;
+                profileOverrides.sweep = true;
             }
             else if (argument == "--synthetic-ir") settings_.syntheticIrPath = pathFromUtf8(requireValue(arguments, i));
             else if (argument == "--check-precision") settings_.syntheticCheckPrecision = true;
             else if (argument == "--no-precision-check") settings_.syntheticCheckPrecision = false;
             else if (argument == "--ir-shape") settings_.syntheticIrShape = parseIrShape(requireValue(arguments, i));
-            else if (argument == "--layers") settings_.syntheticLayers = parseSize(requireValue(arguments, i));
+            else if (argument == "--layers") {
+                settings_.syntheticLayers = parseSize(requireValue(arguments, i));
+                profileOverrides.layers = true;
+            }
             else if (argument == "--requests") {
                 const std::string value = requireValue(arguments, i);
                 if (value == "auto") settings_.syntheticRequests = 0;
                 else settings_.syntheticRequests = parseSize(value);
+                profileOverrides.requests = true;
             }
             else if (argument == "--hint") {
                 const std::string value = requireValue(arguments, i);
@@ -341,6 +475,7 @@ private:
                     throw std::invalid_argument("Invalid performance hint (expected throughput|latency): " + value);
                 }
                 settings_.syntheticPerformanceHint = value;
+                profileOverrides.hint = true;
             }
             else if (argument == "--tiles") {
                 const std::string value = requireValue(arguments, i);
@@ -366,6 +501,7 @@ private:
             } else if (argument == "--output") settings_.outputPrefix = pathFromUtf8(requireValue(arguments, i));
             else throw std::invalid_argument("Unknown argument: " + argument);
         }
+        applySyntheticProfile(settings_, profileOverrides);
     }
 
     static std::filesystem::path absoluteNormalized(const std::filesystem::path& path) {
@@ -825,6 +961,7 @@ private:
         const std::vector<std::uint64_t> sizes = irImport
             ? std::vector<std::uint64_t>{settings_.syntheticIrShape[0]}
             : (settings_.syntheticSweep ? sweepSizes : std::vector<std::uint64_t>{settings_.syntheticSize});
+        preflightSynthetic(settings_, devices, sizes);
         win::SyntheticPeakOptions options;
         options.iterations = settings_.iterations;
         options.warmupIterations = settings_.warmupIterations;
@@ -838,6 +975,36 @@ private:
         options.m = settings_.syntheticIrShape[0];
         options.k = settings_.syntheticIrShape[1];
         options.n = settings_.syntheticIrShape[2];
+        const auto printEffectiveParameters = [&]() {
+            std::cout << "Effective synthetic parameters | profile: " << settings_.syntheticProfile
+                      << " | device: " << settings_.syntheticDevice
+                      << " | graph: " << (irImport ? "imported IR" : "generated tower")
+                      << " | run: ";
+            if (irImport) {
+                std::cout << "shape " << settings_.syntheticIrShape[0] << "x"
+                          << settings_.syntheticIrShape[1] << "x" << settings_.syntheticIrShape[2];
+            } else if (sweepRun) {
+                std::cout << (settings_.syntheticFullSweep ? "full" : "standard") << " sweep";
+            } else {
+                std::cout << "size " << settings_.syntheticSize;
+            }
+            std::cout << " | iterations: " << settings_.iterations
+                      << " | warmup: " << settings_.warmupIterations
+                      << " | layers: " << settings_.syntheticLayers
+                      << " | requests: ";
+            if (settings_.syntheticRequests == 0) std::cout << "auto";
+            else std::cout << settings_.syntheticRequests;
+            std::cout << " | hint: " << settings_.syntheticPerformanceHint
+                      << " | NPU tiles: ";
+            if (settings_.syntheticTiles < 0) std::cout << "auto";
+            else std::cout << settings_.syntheticTiles;
+            std::cout << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off")
+                      << " | precision check: " << (settings_.syntheticCheckPrecision ? "on" : "off")
+                      << " | memory limit: ";
+            if (settings_.syntheticMemoryLimitMb == 0) std::cout << "unlimited";
+            else std::cout << settings_.syntheticMemoryLimitMb << " MiB";
+            std::cout << " | power boost: " << (settings_.boostPower ? "on" : "off") << '\n';
+        };
         std::cout << std::fixed << std::setprecision(2);
         if (irImport) {
             std::cout << "Synthetic imported quantized IR: " << settings_.syntheticIrPath.string()
@@ -860,24 +1027,8 @@ private:
                       << " (" << computeSyntheticFlops(settings_.syntheticSize, settings_.syntheticLayers) / 1e9
                       << " GFLOP per inference)";
         }
-        std::cout << " | iterations: " << settings_.iterations
-                  << " | warmup: " << settings_.warmupIterations
-                  << " | layers: " << settings_.syntheticLayers
-                  << " | requests: ";
-        if (settings_.syntheticRequests == 0) std::cout << "auto";
-        else std::cout << settings_.syntheticRequests;
-        std::cout << " | hint: " << settings_.syntheticPerformanceHint
-                  << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off");
-        if (settings_.syntheticTiles >= 0) {
-            std::cout << " | NPU tiles: " << settings_.syntheticTiles;
-        }
-        if (irImport) {
-            std::cout << " | precision check: " << (settings_.syntheticCheckPrecision ? "on" : "off");
-            if (settings_.syntheticCheckPrecision) {
-                std::cout << " (profiling overhead; use --no-precision-check for a maximum run)";
-            }
-        }
         std::cout << '\n';
+        printEffectiveParameters();
         if (devices.size() > 1) {
             std::cout << "Devices run sequentially in this process; use separate --device runs for isolated measurements.\n";
         }
@@ -976,6 +1127,7 @@ private:
             updateTopsSummary(topsSummary, result.device, "", result.achievedTops, detail);
         }
         printTopsSummary(topsSummary, "Synthetic benchmark TOPS summary (best achieved per device):");
+        printEffectiveParameters();
     }
 
     int interactive() {
@@ -988,9 +1140,10 @@ private:
                          "[5] Select matrix (recommended/all/single/hetero/parallel)\n"
                          "[6] Set iterations and warmup\n"
                          "[7] Install dependency or open driver page\n"
-                         "[8] Toggle NPU background mode and delay\n"
-                         "[9] Synthetic sweep/size/turbo options\n"
-                         "[L] Synthetic tower/request/IR options (layers/requests/hint/tiles/IR)\n"
+                         "[N] NPU background/delay and turbo (turbo currently "
+                         << (settings_.syntheticTurbo ? "on" : "off") << ")\n"
+                         "[9] Synthetic sweep/size options\n"
+                         "[L] Synthetic profile/tower/request/IR options\n"
                          "[P] Show/switch power scheme\n"
                          "[T] Toggle power boost for runs (currently "
                          << (settings_.boostPower ? "on" : "off") << ")\n"
@@ -1038,7 +1191,9 @@ private:
                     std::string id;
                     std::getline(std::cin, id);
                     installDependency(id);
-                } else if (command == "8") {
+                } else if (command == "n" || command == "N") {
+                    std::cout << "NPU background mode: " << (settings_.background ? "on" : "off")
+                              << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off") << '\n';
                     settings_.background = !settings_.background;
                     if (settings_.background) {
                         std::cout << "Delay between inferences in ms: " << std::flush;
@@ -1046,7 +1201,17 @@ private:
                         std::getline(std::cin, value);
                         settings_.backgroundDelay = std::chrono::milliseconds(parseSize(value, true));
                     }
-                    std::cout << "NPU background mode: " << (settings_.background ? "on" : "off") << '\n';
+                    std::cout << "NPU turbo [" << (settings_.syntheticTurbo ? "on" : "off")
+                              << "], new value (on/off, Enter = keep): " << std::flush;
+                    std::string turboValue;
+                    std::getline(std::cin, turboValue);
+                    if (turboValue == "on") settings_.syntheticTurbo = true;
+                    else if (turboValue == "off") settings_.syntheticTurbo = false;
+                    else if (!turboValue.empty()) {
+                        throw std::invalid_argument("Invalid turbo value (expected on|off): " + turboValue);
+                    }
+                    std::cout << "NPU background mode: " << (settings_.background ? "on" : "off")
+                              << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off") << '\n';
                 } else if (command == "9") {
                     std::cout << "[S] Standard-Sweep, [F] Full-Sweep (Protokoll) oder [E] Einzelgröße [S]: "
                               << std::flush;
@@ -1071,15 +1236,16 @@ private:
                         settings_.syntheticSweepSelected = true;
                         settings_.syntheticFullSweep = false;
                     }
-                    std::cout << "NPU turbo [" << (settings_.syntheticTurbo ? "on" : "off")
-                              << "], new value (on/off, Enter = keep): " << std::flush;
-                    std::string turboValue;
-                    std::getline(std::cin, turboValue);
-                    if (turboValue == "on") settings_.syntheticTurbo = true;
-                    else if (turboValue == "off") settings_.syntheticTurbo = false;
                     std::cout << "Synthetic sweep options updated; press S to run\n";
                 } else if (command == "l" || command == "L") {
                     std::string value;
+                    std::cout << "Profile (manual/peak/decode) [" << settings_.syntheticProfile
+                              << "], Enter = keep: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (!value.empty()) {
+                        settings_.syntheticProfile = parseSyntheticProfile(value);
+                        applySyntheticProfile(settings_, SyntheticProfileOverrides{});
+                    }
                     std::cout << "MatMul layers [" << settings_.syntheticLayers << "]: " << std::flush;
                     std::getline(std::cin, value);
                     if (!value.empty()) settings_.syntheticLayers = parseSize(value);
@@ -1183,6 +1349,7 @@ private:
                      "Synthetic benchmark (menu S):\n"
                      "  --synthetic-benchmark (alias: --synthetic)\n"
                      "              [--sweep|--full-sweep] [--size 4096] [--device all|CPU|GPU|NPU]\n"
+                     "              [--profile manual|peak|decode] [--memory-limit-mb 4096]\n"
                      "              [--iterations 20] [--warmup 3] [--turbo on|off] [--boost-power]\n"
                      "              [--layers 1] [--requests 1|auto] [--hint throughput|latency]\n"
                      "              [--tiles N] [--synthetic-ir model.xml --ir-shape MxKxN]\n"
@@ -1202,6 +1369,13 @@ private:
                      "(1000 = non-aligned reference);\n"
                      "--full-sweep adds 1, 16, 64, 128, 256, 768, 1536 and 3072.\n"
                      "--size N runs one size, --sweep selects the standard ladder.\n"
+                     "--profile peak selects throughput, automatic requests, 50 iterations,\n"
+                     "10 warmup runs and four layers for generated towers; decode selects\n"
+                     "size 1, one layer/request, latency hint and 100 iterations. Explicit\n"
+                     "CLI options win over profile defaults; imported IR shape/layers stay fixed.\n"
+                     "--memory-limit-mb rejects estimated graph storage above the limit before\n"
+                     "compilation (default 4096 MiB, 0 = unlimited); plugin memory is additional.\n"
+                     "The preflight reports AC/battery and the effective power scheme.\n"
                      "--layers N chains N static MatMuls (1..64, default 1).\n"
                      "--synthetic-ir imports one static quantized OpenVINO IR (XML and\n"
                      "matching BIN). --ir-shape MxKxN and --layers must match the model:\n"
@@ -1229,7 +1403,8 @@ private:
                      "(GUID-exact, also on error and via Ctrl+C handler). System-wide\n"
                      "during the run: all other apps get the high-performance scheme too.\n"
                      "Without a command the interactive menu starts. B starts the image benchmark;\n"
-                     "S starts the synthetic benchmark. Menu 9 and L only change synthetic options.\n";
+                     "S starts the synthetic benchmark. Menu 9 and L only change synthetic options;\n"
+                     "N shows/changes NPU background mode, delay and turbo on/off state.\n";
     }
 };
 
