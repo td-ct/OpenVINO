@@ -13,8 +13,10 @@
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -26,6 +28,7 @@
 #include <ovwb/preprocessing.hpp>
 #include <ovwb/results.hpp>
 #include <ovwb/sha256.hpp>
+#include <ovwb/tuner.hpp>
 
 namespace ovwb {
 namespace {
@@ -203,14 +206,14 @@ struct SyntheticProfileOverrides {
 };
 
 std::string parseSyntheticProfile(const std::string& value) {
-    if (value == "manual" || value == "peak" || value == "decode") {
+    if (value == "manual" || value == "peak" || value == "decode" || value == "auto") {
         return value;
     }
-    throw std::invalid_argument("Invalid synthetic profile (expected manual|peak|decode): " + value);
+    throw std::invalid_argument("Invalid synthetic profile (expected manual|peak|decode|auto): " + value);
 }
 
 void applySyntheticProfile(Settings& settings, const SyntheticProfileOverrides& overrides) {
-    if (settings.syntheticProfile == "manual") {
+    if (settings.syntheticProfile == "manual" || settings.syntheticProfile == "auto") {
         return;
     }
     const bool generatedGraph = settings.syntheticIrPath.empty();
@@ -366,6 +369,8 @@ public:
             runBenchmark();
         } else if (settings_.command == "synthetic-benchmark") {
             runSynthetic();
+        } else if (settings_.command == "auto-tune") {
+            runAutoTune();
         } else if (settings_.command == "power-scheme") {
             changePowerScheme();
         } else {
@@ -381,6 +386,8 @@ private:
     std::filesystem::path standardImage_;
     std::vector<BenchmarkResult> lastResults_;
     mutable std::string runtimeKey_;
+    std::map<std::string, SyntheticTuningParameters> tunedSynthetic_;
+    bool runningTunedDevice_ = false;
 
     void setCommand(const std::string& command) {
         if (settings_.command != "interactive") {
@@ -406,6 +413,7 @@ private:
             else if (argument == "--download-models") setCommand("download-models");
             else if (argument == "--benchmark" || argument == "--image-benchmark") setCommand("image-benchmark");
             else if (argument == "--synthetic" || argument == "--synthetic-benchmark") setCommand("synthetic-benchmark");
+            else if (argument == "--auto-tune") setCommand("auto-tune");
             else if (argument == "--power-scheme") {
                 setCommand("power-scheme");
                 settings_.powerScheme = requireValue(arguments, i);
@@ -926,9 +934,8 @@ private:
         printTopsSummary(topsSummary, "Image benchmark TOPS summary (best achieved per unit/configuration):");
     }
 
-    void runSynthetic() {
-        auto engine = ensureEngine();
-        const auto available = engine->availableDevices();
+    std::vector<std::string> resolveSyntheticDevices(IInferenceEngine& engine) const {
+        const auto available = engine.availableDevices();
         std::vector<std::string> devices;
         if (settings_.syntheticDevice == "all") {
             devices = available;
@@ -940,6 +947,290 @@ private:
         }
         if (devices.empty()) {
             throw std::runtime_error("No OpenVINO devices available");
+        }
+        return devices;
+    }
+
+    SyntheticTuningParameters currentTuningParameters() const {
+        SyntheticTuningParameters parameters;
+        parameters.size = settings_.syntheticIrPath.empty()
+            ? settings_.syntheticSize
+            : settings_.syntheticIrShape[0];
+        parameters.layers = settings_.syntheticLayers;
+        parameters.requests = settings_.syntheticRequests;
+        parameters.performanceHint = settings_.syntheticPerformanceHint;
+        parameters.npuTiles = settings_.syntheticTiles;
+        parameters.npuTurbo = settings_.syntheticTurbo;
+        parameters.iterations = settings_.iterations;
+        parameters.warmupIterations = settings_.warmupIterations;
+        return clampSyntheticTuningParameters(std::move(parameters));
+    }
+
+    static void applyTuningParameters(Settings& settings, const SyntheticTuningParameters& parameters) {
+        settings.syntheticSize = parameters.size;
+        settings.syntheticLayers = parameters.layers;
+        settings.syntheticRequests = parameters.requests;
+        settings.syntheticPerformanceHint = parameters.performanceHint;
+        settings.syntheticTiles = parameters.npuTiles;
+        settings.syntheticTurbo = parameters.npuTurbo;
+        settings.iterations = parameters.iterations;
+        settings.warmupIterations = parameters.warmupIterations;
+        settings.syntheticSweep = false;
+        settings.syntheticSweepSelected = false;
+        settings.syntheticFullSweep = false;
+    }
+
+    win::SyntheticPeakOptions makeSyntheticOptions(const Settings& settings) const {
+        win::SyntheticPeakOptions options;
+        options.iterations = settings.iterations;
+        options.warmupIterations = settings.warmupIterations;
+        options.layers = settings.syntheticLayers;
+        options.requests = settings.syntheticRequests;
+        options.npuTurbo = settings.syntheticTurbo;
+        options.performanceHint = settings.syntheticPerformanceHint;
+        options.npuTiles = settings.syntheticTiles;
+        options.irPath = settings.syntheticIrPath;
+        options.checkPrecision = settings.syntheticCheckPrecision;
+        options.m = settings.syntheticIrShape[0];
+        options.k = settings.syntheticIrShape[1];
+        options.n = settings.syntheticIrShape[2];
+        return options;
+    }
+
+    std::filesystem::path tunedProfilePath(const std::string& device) const {
+        std::string safeDevice;
+        for (const unsigned char c : device) {
+            safeDevice.push_back(std::isalnum(c) ? static_cast<char>(c) : '_');
+        }
+        return settings_.dataRoot / "config" / ("synthetic-tuned-" + safeDevice + ".json");
+    }
+
+    SyntheticTuningParameters tunedParametersForDevice(const std::string& device) {
+        const auto existing = tunedSynthetic_.find(device);
+        if (existing != tunedSynthetic_.end()) {
+            return existing->second;
+        }
+        const auto path = tunedProfilePath(device);
+        if (!std::filesystem::is_regular_file(path)) {
+            throw std::runtime_error("No tuned synthetic profile for " + device +
+                                     ". Run menu A or --auto-tune first.");
+        }
+        std::ifstream input(path, std::ios::binary);
+        std::ostringstream content;
+        content << input.rdbuf();
+        try {
+            auto parameters = syntheticTuningFromJson(content.str());
+            tunedSynthetic_[device] = parameters;
+            return parameters;
+        } catch (const std::exception& error) {
+            throw std::runtime_error("Cannot load tuned synthetic profile " + path.string() +
+                                     ": " + error.what() + ". Run menu A to replace it.");
+        }
+    }
+
+    void saveTunedParameters(const std::string& device, const SyntheticTuningParameters& parameters) const {
+        const auto path = tunedProfilePath(device);
+        std::filesystem::create_directories(path.parent_path());
+        auto temporary = path;
+        temporary += ".tmp";
+        {
+            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+            output << syntheticTuningToJson(parameters) << '\n';
+            if (!output) {
+                throw std::runtime_error("Cannot write tuned synthetic profile: " + temporary.string());
+            }
+        }
+        if (!MoveFileExW(temporary.wstring().c_str(), path.wstring().c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const auto error = GetLastError();
+            std::filesystem::remove(temporary);
+            throw std::runtime_error("Cannot replace tuned synthetic profile " + path.string() +
+                                     " (Windows error " + std::to_string(error) + ")");
+        }
+        std::cout << "Saved tuned profile: " << path << '\n';
+    }
+
+    static void printTuningParameters(const SyntheticTuningParameters& parameters) {
+        std::cout << "size " << parameters.size << " | layers " << parameters.layers
+                  << " | requests " << (parameters.requests == 0 ? "auto" : std::to_string(parameters.requests))
+                  << " | hint " << parameters.performanceHint
+                  << " | tiles " << (parameters.npuTiles < 0 ? "auto" : std::to_string(parameters.npuTiles))
+                  << " | turbo " << (parameters.npuTurbo ? "on" : "off");
+    }
+
+    SyntheticTuningParameters tuneSyntheticDevice(const std::string& device) {
+        const bool importedIr = !settings_.syntheticIrPath.empty();
+        const std::size_t finalIterations = settings_.iterations;
+        const std::size_t finalWarmup = settings_.warmupIterations;
+        SyntheticTuningParameters best = currentTuningParameters();
+        const std::vector<SyntheticTuningStage> stages{
+            SyntheticTuningStage::Geometry,
+            SyntheticTuningStage::Execution,
+            SyntheticTuningStage::Npu,
+        };
+        for (const auto stage : stages) {
+            if (stage == SyntheticTuningStage::Geometry && importedIr) {
+                continue;
+            }
+            if (stage == SyntheticTuningStage::Npu && device != "NPU") {
+                continue;
+            }
+            const auto candidates = makeSyntheticTuningCandidates(best, device, importedIr, stage);
+            std::vector<double> scores;
+            scores.reserve(candidates.size());
+            std::cout << "  Tuning stage " << static_cast<int>(stage) << " (" << candidates.size()
+                      << " candidates, 3 repetitions)\n";
+            for (const auto& candidate : candidates) {
+                auto search = candidate;
+                search.iterations = std::max<std::size_t>(3, std::min<std::size_t>(finalIterations, 8));
+                search.warmupIterations = std::min<std::size_t>(finalWarmup, 2);
+                const long double importedBytes = importedIr
+                    ? estimateSyntheticGraphBytes(settings_, search.size)
+                    : 0.0L;
+                const long double estimated = estimateSyntheticTuningGraphBytes(search, importedIr, importedBytes);
+                const long double limit = static_cast<long double>(settings_.syntheticMemoryLimitMb) *
+                                          1024.0L * 1024.0L;
+                if (settings_.syntheticMemoryLimitMb > 0 && estimated > limit) {
+                    std::cout << "    SKIP ";
+                    printTuningParameters(search);
+                    std::cout << " | estimated " << formatByteEstimate(estimated) << " exceeds limit\n";
+                    scores.push_back(0.0);
+                    continue;
+                }
+                std::vector<double> samples;
+                std::string lastError;
+                for (int repetition = 0; repetition < 3; ++repetition) {
+                    Settings candidateSettings = settings_;
+                    applyTuningParameters(candidateSettings, search);
+                    auto options = makeSyntheticOptions(candidateSettings);
+                    options.checkPrecision = false;
+                    try {
+                        const auto results = win::runSyntheticInt8PeakTest({device}, {search.size}, options);
+                        if (!results.empty() && results.front().success && results.front().achievedTops > 0.0) {
+                            samples.push_back(results.front().achievedTops);
+                        } else if (!results.empty()) {
+                            lastError = results.front().error;
+                        }
+                    } catch (const std::exception& error) {
+                        lastError = error.what();
+                    }
+                }
+                const double score = samples.empty() ? 0.0 : medianOf(std::move(samples));
+                scores.push_back(score);
+                std::cout << "    ";
+                printTuningParameters(search);
+                std::cout << " | median " << score << " TOPS";
+                if (score == 0.0 && !lastError.empty()) {
+                    std::cout << " | " << lastError;
+                }
+                std::cout << '\n';
+            }
+            std::size_t bestIndex = 0;
+            try {
+                bestIndex = bestSyntheticTuningCandidate(scores);
+            } catch (const std::exception&) {
+                throw std::runtime_error("Auto tuning failed for " + device + " in stage " +
+                                         std::to_string(static_cast<int>(stage)) +
+                                         "; no candidate produced a successful measurement");
+            }
+            best = candidates[bestIndex];
+            best.iterations = finalIterations;
+            best.warmupIterations = finalWarmup;
+            std::cout << "  Stage winner: ";
+            printTuningParameters(best);
+            std::cout << " | " << scores[bestIndex] << " TOPS\n";
+        }
+
+        std::vector<double> finalSamples;
+        std::string finalError;
+        for (int repetition = 0; repetition < 3; ++repetition) {
+            Settings finalSettings = settings_;
+            applyTuningParameters(finalSettings, best);
+            auto options = makeSyntheticOptions(finalSettings);
+            options.checkPrecision = settings_.syntheticCheckPrecision;
+            try {
+                const auto results = win::runSyntheticInt8PeakTest({device}, {best.size}, options);
+                if (!results.empty() && results.front().success && results.front().achievedTops > 0.0) {
+                    finalSamples.push_back(results.front().achievedTops);
+                } else if (!results.empty()) {
+                    finalError = results.front().error;
+                }
+            } catch (const std::exception& error) {
+                finalError = error.what();
+            }
+        }
+        if (finalSamples.empty()) {
+            throw std::runtime_error("Final validation failed for " + device +
+                                     (finalError.empty() ? "" : ": " + finalError));
+        }
+        const double finalScore = medianOf(std::move(finalSamples));
+        std::cout << "  FINAL " << device << " | ";
+        printTuningParameters(best);
+        std::cout << " | iterations " << best.iterations << " | warmup " << best.warmupIterations
+                  << " | median " << finalScore << " TOPS\n";
+        return best;
+    }
+
+    void runAutoTune() {
+        auto engine = ensureEngine();
+        const auto devices = resolveSyntheticDevices(*engine);
+        const bool importedIr = !settings_.syntheticIrPath.empty();
+        if (importedIr && settings_.syntheticSweepSelected) {
+            throw std::invalid_argument("IR import requires a single static model; disable Sweep before auto tuning");
+        }
+        if (importedIr && (settings_.syntheticIrShape[0] == 0 || settings_.syntheticIrShape[1] == 0 ||
+                           settings_.syntheticIrShape[2] == 0)) {
+            throw std::invalid_argument("--synthetic-ir requires --ir-shape MxKxN before auto tuning");
+        }
+        PowerBoostGuard powerBoost(settings_.boostPower);
+        std::cout << "Auto tuning synthetic parameters | devices: " << devices.size()
+                  << " | search repetitions: 3 | final repetitions: 3\n";
+        for (const auto& device : devices) {
+            std::cout << "Auto tuning " << device << '\n';
+            const auto best = tuneSyntheticDevice(device);
+            tunedSynthetic_[device] = best;
+            saveTunedParameters(device, best);
+            if (devices.size() == 1) {
+                applyTuningParameters(settings_, best);
+            }
+        }
+        settings_.syntheticProfile = "auto";
+        std::cout << "Auto tuning complete. Press S for the tuned synthetic benchmark; "
+                     "menu L can select manual/peak/decode to leave auto mode.\n";
+    }
+
+    void runTunedSynthetic(const std::vector<std::string>& devices) {
+        std::map<std::string, SyntheticTuningParameters> selected;
+        for (const auto& device : devices) {
+            selected.emplace(device, tunedParametersForDevice(device));
+        }
+        PowerBoostGuard powerBoost(settings_.boostPower);
+        std::cout << "Auto-tuned synthetic run | one saved parameter set per device\n";
+        for (const auto& device : devices) {
+            const Settings saved = settings_;
+            try {
+                applyTuningParameters(settings_, selected.at(device));
+                settings_.syntheticProfile = "auto";
+                settings_.syntheticDevice = device;
+                settings_.boostPower = false;  // the outer guard owns the system-wide change
+                runningTunedDevice_ = true;
+                runSynthetic();
+            } catch (...) {
+                settings_ = saved;
+                runningTunedDevice_ = false;
+                throw;
+            }
+            settings_ = saved;
+            runningTunedDevice_ = false;
+        }
+    }
+
+    void runSynthetic() {
+        auto engine = ensureEngine();
+        const auto devices = resolveSyntheticDevices(*engine);
+        if (settings_.syntheticProfile == "auto" && !runningTunedDevice_) {
+            runTunedSynthetic(devices);
+            return;
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
         const bool irImport = !settings_.syntheticIrPath.empty();
@@ -1147,8 +1438,9 @@ private:
                          "[P] Show/switch power scheme\n"
                          "[T] Toggle power boost for runs (currently "
                          << (settings_.boostPower ? "on" : "off") << ")\n"
+                         "[A] Auto-tune synthetic parameters (then use S)\n"
                          "[B] Start image benchmark\n"
-                         "[S] Start synthetic benchmark\n"
+                         "[S] Start synthetic benchmark (profile: " << settings_.syntheticProfile << ")\n"
                          "[U] Open Windows Update\n"
                          "[Q] Quit\n"
                          "> " << std::flush;
@@ -1239,7 +1531,7 @@ private:
                     std::cout << "Synthetic sweep options updated; press S to run\n";
                 } else if (command == "l" || command == "L") {
                     std::string value;
-                    std::cout << "Profile (manual/peak/decode) [" << settings_.syntheticProfile
+                    std::cout << "Profile (manual/peak/decode/auto) [" << settings_.syntheticProfile
                               << "], Enter = keep: " << std::flush;
                     std::getline(std::cin, value);
                     if (!value.empty()) {
@@ -1323,7 +1615,8 @@ private:
                     settings_.boostPower = !settings_.boostPower;
                     std::cout << "Power boost for benchmark runs: "
                               << (settings_.boostPower ? "on" : "off") << '\n';
-                } else if (command == "b" || command == "B") runBenchmark();
+                } else if (command == "a" || command == "A") runAutoTune();
+                else if (command == "b" || command == "B") runBenchmark();
                 else if (command == "s" || command == "S") runSynthetic();
                 else if (command == "u" || command == "U") win::openWindowsUpdate();
                 else if (command == "q" || command == "Q") return 0;
@@ -1349,11 +1642,14 @@ private:
                      "Synthetic benchmark (menu S):\n"
                      "  --synthetic-benchmark (alias: --synthetic)\n"
                      "              [--sweep|--full-sweep] [--size 4096] [--device all|CPU|GPU|NPU]\n"
-                     "              [--profile manual|peak|decode] [--memory-limit-mb 4096]\n"
+                     "              [--profile manual|peak|decode|auto] [--memory-limit-mb 4096]\n"
                      "              [--iterations 20] [--warmup 3] [--turbo on|off] [--boost-power]\n"
                      "              [--layers 1] [--requests 1|auto] [--hint throughput|latency]\n"
                      "              [--tiles N] [--synthetic-ir model.xml --ir-shape MxKxN]\n"
                      "              [--check-precision|--no-precision-check]\n"
+                     "Auto tuning (menu A, then S):\n"
+                     "  --auto-tune [--device all|CPU|GPU|NPU] [--synthetic-ir model.xml]\n"
+                     "              [--memory-limit-mb 4096] [--iterations 20] [--warmup 3]\n"
                      "  --power-scheme <high-performance|balanced|power-saver>\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
@@ -1376,6 +1672,11 @@ private:
                      "--memory-limit-mb rejects estimated graph storage above the limit before\n"
                      "compilation (default 4096 MiB, 0 = unlimited); plugin memory is additional.\n"
                      "The preflight reports AC/battery and the effective power scheme.\n"
+                     "--auto-tune (menu A) searches size/layers, requests/hint and NPU\n"
+                     "tiles/turbo sequentially with three-repeat medians, validates the\n"
+                     "winner at full length, and saves one JSON profile per device under\n"
+                     "dataRoot/config. --profile auto (or A followed by S) uses those\n"
+                     "saved per-device settings; manual/peak/decode leave auto mode.\n"
                      "--layers N chains N static MatMuls (1..64, default 1).\n"
                      "--synthetic-ir imports one static quantized OpenVINO IR (XML and\n"
                      "matching BIN). --ir-shape MxKxN and --layers must match the model:\n"
@@ -1403,8 +1704,9 @@ private:
                      "(GUID-exact, also on error and via Ctrl+C handler). System-wide\n"
                      "during the run: all other apps get the high-performance scheme too.\n"
                      "Without a command the interactive menu starts. B starts the image benchmark;\n"
-                     "S starts the synthetic benchmark. Menu 9 and L only change synthetic options;\n"
-                     "N shows/changes NPU background mode, delay and turbo on/off state.\n";
+                     "S starts the synthetic benchmark. A tunes synthetic parameters first;\n"
+                     "menu 9 and L only change synthetic options. N shows/changes NPU\n"
+                     "background mode, delay and turbo on/off state.\n";
     }
 };
 

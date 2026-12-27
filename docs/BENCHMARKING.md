@@ -71,10 +71,18 @@ Daraus folgt keine garantierte minimale Leistungsaufnahme. Für Energievergleich
 | `--tiles N` | Setzt `NPU_TILES` nur bei NPU-Kompilaten. `-1`/Default überlässt die Tilung dem Plugin; der Systemcheck zeigt `NPU_MAX_TILES`. |
 | `--full-sweep` | Erweitert die Standardleiter `512, 1000, 1024, 2048, 4096` zu `1, 16, 64, 128, 256, 512, 768, 1000, 1024, 1536, 2048, 3072, 4096`. `1000` bleibt die nicht-aligned Referenz neben `1024`. |
 | `--size N` | Misst eine einzelne Größe statt einer Leiter; zulässig sind jetzt `1..8192`. |
-| `--profile manual|peak|decode` | `peak` wählt für generierte Türme `throughput`, automatische Requests, 50 Iterationen, 10 Warmup-Runden und vier Layer; `decode` wählt Größe 1, einen Layer/Request, `latency` und 100 Iterationen. Explizite CLI-Optionen haben Vorrang; importierte IRs behalten Shape und Layer-Zahl. |
+| `--profile manual|peak|decode|auto` | `peak` wählt für generierte Türme `throughput`, automatische Requests, 50 Iterationen, 10 Warmup-Runden und vier Layer; `decode` wählt Größe 1, einen Layer/Request, `latency` und 100 Iterationen. `auto` verwendet die unter «Auto-Tuning» gespeicherten Geräteprofile. Explizite CLI-Optionen haben Vorrang; importierte IRs behalten Shape und Layer-Zahl. |
 | `--memory-limit-mb N` | Bricht vor dem Kompilieren ab, wenn die konservative Graph-Speicherabschätzung das Limit übersteigt. Standard `4096` MiB, `0` = unbegrenzt. Plugin-/Runtime-Speicher ist zusätzlich. |
 
 Der Preflight zeigt Netzteil-/Batteriestatus und das effektive Windows-Energieschema. Bei Batteriebetrieb wird eine Warnung ausgegeben; das Schema wird nicht automatisch geändert. Die vollständigen effektiven Parameter erscheinen vor und nach dem Lauf, die tatsächlich aufgelöste Request-Zahl weiterhin pro Ergebniszeile.
+
+### Auto-Tuning (Menü A)
+
+`A` beziehungsweise `--auto-tune` optimiert die Synthetic-Parameter vor einem späteren `S`-Lauf. Die Suche läuft streng sequenziell und in drei Koordinatenstufen: zuerst Size/Layer, dann Requests/Performance-Hint und bei der NPU anschließend Tiles/Turbo. Das ist eine grobe Koordinatensuche, keine erschöpfende gemeinsame Optimierung aller Kombinationen. Importierte IRs behalten ihre statische Shape und Layer-Zahl; dort werden nur Execution-/NPU-Parameter variiert.
+
+Jeder Kandidat erhält drei kurze Messwiederholungen; ausgewählt wird nach dem Median der erreichten TOPS, nicht nach einem einzelnen Maximum. Kandidaten über dem Speicherlimit werden vor dem Compile übersprungen. Precision-Profiling ist während der Suche aus, damit es die Kandidatenbewertung nicht verfälscht. Der Gewinner wird anschließend dreimal mit den eingestellten vollen Iterations-/Warmup-Werten validiert; dort wird der Precision-Check entsprechend der aktuellen Einstellung wieder aktiviert.
+
+Das Ergebnis wird atomar über eine Temp-Datei pro Gerät unter `dataRoot/config/synthetic-tuned-<device>.json` gespeichert. `S` mit Profil `auto` lädt diese Profile und führt die Geräte mit ihren jeweils eigenen Parametern nacheinander aus. Fehlt ein Profil oder ist es korrupt, bricht der Lauf mit einem klaren Hinweis ab; `A` erzeugt es neu. `manual`, `peak` und `decode` verlassen den Automodus. Da die Messung weiterhin vom Takt-, Thermik- und Systemauslastungszustand abhängt, ist das Tuning-Ergebnis keine Garantie für ein stabiles Plateau.
 
 ### Importiertes NNCF-IR
 

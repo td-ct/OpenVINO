@@ -21,6 +21,7 @@ add_library(ovwb_core STATIC
     core/src/preprocessing.cpp
     core/src/results.cpp
     core/src/sha256.cpp
+    core/src/tuner.cpp
 )
 
 target_include_directories(ovwb_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core/include)

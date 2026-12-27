@@ -18,13 +18,14 @@ Native C++20-Anwendung für OpenVINO-Bildbenchmarks auf CPU, GPU und NPU. Die Ap
 - Peak-TOPS pro Gerät im Systemcheck (aus `DEVICE_GOPS`) und erreichte TOPS im Benchmark über `--flops` bzw. `gflops` in `config/models.json`
 - Getrennte Einstiege: Bild-Benchmark über `--image-benchmark`/Menü `B`, synthetischer Benchmark über `--synthetic-benchmark`/Menü `S` (alte CLI-Aliase `--benchmark` und `--synthetic` bleiben gültig); Menü `9`/`L` konfiguriert nur noch Synthetic-Optionen
 - Synthetischer INT8-Peak-Test mit optionalem MatMul-Turm (`--layers`), asynchronen Requests (`--requests auto|N`), Performance-Hints/NPU-Tiles und Standard- oder Full-Sweep; Plain-i8, FQ und profilierte INT8-Ausführung werden ausdrücklich unterschieden
-- Synthetic-Profile `manual`/`peak`/`decode` (`--profile`, Menü `L`), AC-/Power-Preflight und Speicherlimit (`--memory-limit-mb`, Standard 4096 MiB, `0` = unbegrenzt) sowie vollständige Ausgabe der effektiven Parameter vor und nach dem Lauf
+- Synthetic-Profile `manual`/`peak`/`decode`/`auto` (`--profile`, Menü `L`), AC-/Power-Preflight und Speicherlimit (`--memory-limit-mb`, Standard 4096 MiB, `0` = unbegrenzt) sowie vollständige Ausgabe der effektiven Parameter vor und nach dem Lauf
+- Automodus `A`/`--auto-tune`: sequenzielle Kandidatensuche mit Drei-Wiederholungs-Medianen, finaler Validierung und gerätespezifischen JSON-Profilen; anschließendes `S` mit Profil `auto` verwendet die optimierten Parameter
 - Import eines statischen NNCF-quantisierten OpenVINO-IR (`--synthetic-ir`, `--ir-shape MxKxN`) für echte NPU-Precision-Messungen, mit Task-Profil-Nachweis der DPU-Eingangsprecision und ohne Python zur Laufzeit
 - NPU-Turbo-Steuerung (`--turbo on|off`) und Windows-Energieschema-Anzeige/-Wechsel (`--power-scheme`, Menü `P`) sowie temporärer Power-Boost mit automatischem Restore (`--boost-power`, Menü `T`) für Maximalleistungs-Messungen
 
 ## Wichtiger Status
 
-Der plattformunabhängige Kern ist mit 22 Tests abgedeckt. Alle drei Modelle wurden zusätzlich mit der echten OpenVINO-2026.3.1-Runtime auf CPU, GPU und NPU kompiliert und ausgeführt; die Windows-Executable wird mit MSVC gebaut und auf dem Zielnotebook validiert. Die aktuelle Oberfläche ist eine native Win32-Konsole, keine grafische Direct2D-Oberfläche. Eine echte Leistungsmessung in Watt ist nicht enthalten. Der synthetische NPU-FQ-Graph allein ist kein Nachweis für native INT8-Ausführung. Für eine echte INT8-Messung kann ein NNCF-quantisiertes Referenz-IR importiert werden; ein solches Modell ist nicht mitgeliefert. Das Task-Profil kann INT8-/UINT8-DPU-Eingänge nachweisen; ohne diesen Nachweis bleibt der INT8-Peak nur eine Referenz. Ein erreichter Peak oder ein stabiles Plateau ist davon getrennt zu messen.
+Der plattformunabhängige Kern ist mit 23 Tests abgedeckt. Alle drei Modelle wurden zusätzlich mit der echten OpenVINO-2026.3.1-Runtime auf CPU, GPU und NPU kompiliert und ausgeführt; die Windows-Executable wird mit MSVC gebaut und auf dem Zielnotebook validiert. Die aktuelle Oberfläche ist eine native Win32-Konsole, keine grafische Direct2D-Oberfläche. Eine echte Leistungsmessung in Watt ist nicht enthalten. Der synthetische NPU-FQ-Graph allein ist kein Nachweis für native INT8-Ausführung. Für eine echte INT8-Messung kann ein NNCF-quantisiertes Referenz-IR importiert werden; ein solches Modell ist nicht mitgeliefert. Das Task-Profil kann INT8-/UINT8-DPU-Eingänge nachweisen; ohne diesen Nachweis bleibt der INT8-Peak nur eine Referenz. Ein erreichter Peak oder ein stabiles Plateau ist davon getrennt zu messen.
 
 ## Schnellstart nach dem Windows-Build
 
@@ -35,7 +36,7 @@ OpenVINOWorkbench.exe --download-models --model all
 OpenVINOWorkbench.exe --image-benchmark --model all --matrix recommended --iterations 20 --warmup 3
 ```
 
-Ohne Kommandozeilenargumente startet das interaktive Menü. Dort startet `B` den Bild-Benchmark und `S` den synthetischen Benchmark; `9` und `L` verändern nur die Synthetic-Optionen. `3` wählt das Standardbild oder ein eigenes Bild und `N` zeigt/schaltet NPU-Hintergrundmodus und Turbo (`on`/`off`) um.
+Ohne Kommandozeilenargumente startet das interaktive Menü. Dort startet `B` den Bild-Benchmark und `S` den synthetischen Benchmark; `A` optimiert zuerst die Synthetic-Parameter und `S` verwendet sie danach im Profil `auto`. `9` und `L` verändern nur die Synthetic-Optionen. `3` wählt das Standardbild oder ein eigenes Bild und `N` zeigt/schaltet NPU-Hintergrundmodus und Turbo (`on`/`off`) um.
 
 Ein eigener Bildlauf auf ausschließlich der NPU:
 

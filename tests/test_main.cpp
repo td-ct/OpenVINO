@@ -9,6 +9,7 @@
 #include <ovwb/preprocessing.hpp>
 #include <ovwb/results.hpp>
 #include <ovwb/sha256.hpp>
+#include <ovwb/tuner.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -136,6 +137,44 @@ void testJson() {
     CHECK(roundtrip.at("text").stringValue() == value.at("text").stringValue());
     checkThrows([] { (void)ovwb::Json::parse("{invalid}"); });
     checkThrows([] { (void)ovwb::Json::parse(R"({"a":1,"a":2})"); });
+}
+
+void testSyntheticTuner() {
+    ovwb::SyntheticTuningParameters base;
+    base.size = 128;
+    base.layers = 2;
+    base.requests = 3;
+    const auto geometry = ovwb::makeSyntheticTuningCandidates(
+        base, "CPU", false, ovwb::SyntheticTuningStage::Geometry);
+    CHECK(geometry.size() > 1);
+    const auto imported = ovwb::makeSyntheticTuningCandidates(
+        base, "NPU", true, ovwb::SyntheticTuningStage::Geometry);
+    CHECK(imported.size() == 1);
+    const auto execution = ovwb::makeSyntheticTuningCandidates(
+        base, "CPU", false, ovwb::SyntheticTuningStage::Execution);
+    CHECK(execution.size() >= 4);
+    const auto npu = ovwb::makeSyntheticTuningCandidates(
+        base, "NPU", false, ovwb::SyntheticTuningStage::Npu);
+    CHECK(npu.size() >= 5);
+    checkNear(ovwb::medianOf({9.0, 1.0, 5.0}), 5.0);
+    checkNear(ovwb::medianOf({1.0, 3.0, 2.0, 4.0}), 2.5);
+    CHECK(ovwb::bestSyntheticTuningCandidate({0.0, 2.0, 5.0, 1.0}) == 2);
+    checkThrows([] { (void)ovwb::bestSyntheticTuningCandidate({0.0, NAN}); });
+    checkNear(static_cast<double>(ovwb::estimateSyntheticTuningGraphBytes(base, false)),
+              4.0 * 128.0 * 128.0 * 2.0);
+    const auto encoded = ovwb::syntheticTuningToJson(base);
+    const auto decoded = ovwb::syntheticTuningFromJson(encoded);
+    CHECK(decoded.size == base.size && decoded.layers == base.layers);
+    CHECK(decoded.requests == base.requests && decoded.performanceHint == base.performanceHint);
+    checkThrows([] { (void)ovwb::syntheticTuningFromJson("{broken}"); });
+    auto clamped = base;
+    clamped.size = 0;
+    clamped.layers = 1000;
+    clamped.requests = 1000;
+    clamped.npuTiles = 0;
+    clamped = ovwb::clampSyntheticTuningParameters(clamped);
+    CHECK(clamped.size == 1 && clamped.layers == 64 && clamped.requests == 64);
+    CHECK(clamped.npuTiles == -1);
 }
 
 void testSha256() {
@@ -551,6 +590,7 @@ void testWin32HardwareInfo() {
 int main() {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"json", testJson},
+        {"synthetic tuner", testSyntheticTuner},
         {"sha256", testSha256},
         {"official urls", testOfficialUrls},
         {"manifests", testManifests},
