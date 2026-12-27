@@ -1,6 +1,8 @@
 #include "platform.hpp"
+#include "text.hpp"
 
 #include <windows.h>
+#include <objbase.h>
 #include <powrprof.h>
 
 namespace ovwb::win {
@@ -18,7 +20,46 @@ std::string schemeName(const GUID& guid) {
     return "Custom";
 }
 
+// Active temporary power boost, shared with the console control handler so
+// that Ctrl+C / console close also restores the previous scheme.
+std::string g_boostGuid;
+bool g_boostActive = false;
+
+BOOL WINAPI powerBoostCtrlHandler(DWORD ctrlType) {
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT || ctrlType == CTRL_CLOSE_EVENT) {
+        if (g_boostActive && !g_boostGuid.empty()) {
+            setActivePowerSchemeGuid(g_boostGuid);
+            g_boostActive = false;
+        }
+    }
+    return FALSE;  // continue with default handling (process termination)
+}
+
 }  // namespace
+
+std::string activePowerSchemeGuid() {
+    GUID* guid = nullptr;
+    if (PowerGetActiveScheme(nullptr, &guid) != ERROR_SUCCESS || guid == nullptr) {
+        return "";
+    }
+    wchar_t buffer[40];
+    const int length = StringFromGUID2(*guid, buffer, 40);
+    std::string result;
+    if (length > 1) {
+        result = wideToUtf8(std::wstring(buffer, static_cast<std::size_t>(length - 1)));
+    }
+    LocalFree(guid);
+    return result;
+}
+
+bool setActivePowerSchemeGuid(const std::string& guidText) {
+    GUID guid{};
+    const std::wstring wide = utf8ToWide(guidText);
+    if (FAILED(CLSIDFromString(wide.c_str(), &guid))) {
+        return false;
+    }
+    return PowerSetActiveScheme(nullptr, &guid) == ERROR_SUCCESS;
+}
 
 std::string activePowerScheme() {
     GUID* guid = nullptr;
@@ -42,6 +83,32 @@ bool setActivePowerScheme(const std::string& scheme) {
         return false;
     }
     return PowerSetActiveScheme(nullptr, guid) == ERROR_SUCCESS;
+}
+
+bool beginPowerBoost(PowerBoostState& state) {
+    state.previousGuid = activePowerSchemeGuid();
+    if (state.previousGuid.empty()) {
+        return false;
+    }
+    state.previousName = activePowerScheme();
+    if (!setActivePowerScheme("high-performance")) {
+        return false;
+    }
+    g_boostGuid = state.previousGuid;
+    g_boostActive = true;
+    SetConsoleCtrlHandler(powerBoostCtrlHandler, TRUE);
+    return true;
+}
+
+void endPowerBoost(const PowerBoostState& state) {
+    // Idempotent: restoring the same GUID twice is harmless, and the Ctrl+C
+    // handler may already have restored it.
+    if (!state.previousGuid.empty()) {
+        setActivePowerSchemeGuid(state.previousGuid);
+    }
+    g_boostActive = false;
+    g_boostGuid.clear();
+    SetConsoleCtrlHandler(powerBoostCtrlHandler, FALSE);
 }
 
 }  // namespace ovwb::win

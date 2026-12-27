@@ -52,6 +52,17 @@ std::vector<std::string> openVinoDeviceDetails(const std::string& device);
 // Windows power scheme (system-wide setting, changed only on explicit request).
 std::string activePowerScheme();
 bool setActivePowerScheme(const std::string& scheme);  // "high-performance" | "balanced" | "power-saver"
+std::string activePowerSchemeGuid();
+bool setActivePowerSchemeGuid(const std::string& guidText);
+
+// Temporary power boost: save the active scheme (GUID-exact), switch to High
+// performance, restore on endPowerBoost or via the Ctrl+C/close handler.
+struct PowerBoostState {
+    std::string previousGuid;
+    std::string previousName;
+};
+bool beginPowerBoost(PowerBoostState& state);
+void endPowerBoost(const PowerBoostState& state);
 
 struct SyntheticPeakResult {
     std::string device;

@@ -16,6 +16,7 @@ Ohne Argumente startet die native Konsole ein Menü:
 | `8` | NPU-Hintergrundmodus und Pause zwischen Inferenzen einstellen |
 | `9` | Synthetischer INT8-Peak-Test: Größen-Sweep (Standard) oder Einzelgröße, danach NPU-Turbo on/off |
 | `P` | Energieschema anzeigen und systemweit wechseln (mit Bestätigung) |
+| `T` | Temporären Power-Boost für Benchmark-Läufe umschalten (an/aus) |
 | `B` | Benchmark mit den aktuellen Einstellungen starten |
 | `U` | Windows Update öffnen |
 | `Q` | Beenden |
@@ -53,10 +54,11 @@ Allgemeine Optionen:
 --size <matrixgroesse>
 --sweep
 --turbo <on|off>
+--boost-power
 --device <all|CPU|GPU|NPU>
 ```
 
-`--flops` überschreibt die GFLOPs-Angabe aus `config/models.json` und ergänzt erreichte TOPS (GFLOPs × FPS / 1000) in jeder Benchmark-Zeile sowie als Spalte `achievedTops` in CSV/JSON. `--synthetic` startet den synthetischen Peak-Test (siehe [Benchmark-Methodik](BENCHMARKING.md)): Standard ist ein Größen-Sweep (512, 1000, 1024, 2048, 4096; 1000 dient als nicht-aligned Referenz) mit BEST-Zeile pro Gerät, `--size N` misst stattdessen eine einzelne Matrixgröße, `--sweep` erzwingt die Leiter explizit. `--device` beschränkt den Lauf auf ein Gerät. `--turbo on|off` schaltet die NPU-Turbo-Property für die synthetischen Kompilate (Standard: on, nur auf die NPU angewandt, mit automatischem Retry ohne den Schlüssel bei Ablehnung). `--power-scheme` zeigt das aktive Windows-Energieschema und wechselt es nach Bestätigung systemweit; der Systemcheck (`--check`, Menü `1`) zeigt das Schema mit Warnung, wenn es nicht „High performance" ist.
+`--flops` überschreibt die GFLOPs-Angabe aus `config/models.json` und ergänzt erreichte TOPS (GFLOPs × FPS / 1000) in jeder Benchmark-Zeile sowie als Spalte `achievedTops` in CSV/JSON. `--synthetic` startet den synthetischen Peak-Test (siehe [Benchmark-Methodik](BENCHMARKING.md)): Standard ist ein Größen-Sweep (512, 1000, 1024, 2048, 4096; 1000 dient als nicht-aligned Referenz) mit BEST-Zeile pro Gerät, `--size N` misst stattdessen eine einzelne Matrixgröße, `--sweep` erzwingt die Leiter explizit. `--device` beschränkt den Lauf auf ein Gerät. `--turbo on|off` schaltet die NPU-Turbo-Property für die synthetischen Kompilate (Standard: on, nur auf die NPU angewandt, mit automatischem Retry ohne den Schlüssel bei Ablehnung). `--power-scheme` zeigt das aktive Windows-Energieschema und wechselt es nach Bestätigung systemweit; der Systemcheck (`--check`, Menü `1`) zeigt das Schema mit Warnung, wenn es nicht „High performance" ist. `--boost-power` (Menü `T`) schaltet für die Dauer eines Benchmark-/Synthetic-Laufs temporär auf „High performance" und stellt danach den vorherigen Zustand GUID-exakt wieder her — auch bei Fehlern und über einen Ctrl+C-Handler. Achtung: Während des Laufs gilt das Schema systemweit für alle Programme.
 
 ## Dependency-IDs
 

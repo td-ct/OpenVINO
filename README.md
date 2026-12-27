@@ -17,7 +17,7 @@ Native C++20-Anwendung für OpenVINO-Bildbenchmarks auf CPU, GPU und NPU. Die Ap
 - Ergebnisanzeige sowie JSON- und CSV-Export
 - Peak-TOPS pro Gerät im Systemcheck (aus `DEVICE_GOPS`) und erreichte TOPS im Benchmark über `--flops` bzw. `gflops` in `config/models.json`
 - Synthetischer INT8-Peak-Test (`--synthetic`, Menü `9`): standardmäßig Größen-Sweep über 512–4096 mit BEST-Zeile pro Gerät, dichte Matmul gegen den Geräte-Peak, mit automatischer Graph-Anpassung pro Plugin
-- NPU-Turbo-Steuerung (`--turbo on|off`) und Windows-Energieschema-Anzeige/-Wechsel (`--power-scheme`, Menü `P`) für Maximalleistungs-Messungen
+- NPU-Turbo-Steuerung (`--turbo on|off`) und Windows-Energieschema-Anzeige/-Wechsel (`--power-scheme`, Menü `P`) sowie temporärer Power-Boost mit automatischem Restore (`--boost-power`, Menü `T`) für Maximalleistungs-Messungen
 
 ## Wichtiger Status
 

@@ -116,9 +116,43 @@ struct Settings {
     bool syntheticSweep = true;
     bool syntheticTurbo = true;
     std::string powerScheme;
+    bool boostPower = false;
     bool background = false;
     bool imageSelected = false;
     std::chrono::milliseconds backgroundDelay{0};
+};
+
+// Temporary system-wide power boost for a measurement run. Restores the
+// previous scheme on destruction (normal exit, exception) and via the
+// Ctrl+C/close handler installed by beginPowerBoost.
+class PowerBoostGuard {
+public:
+    explicit PowerBoostGuard(bool enabled) {
+        if (!enabled) {
+            return;
+        }
+        active_ = win::beginPowerBoost(state_);
+        if (active_) {
+            std::cout << "Power boost: '" << state_.previousName
+                      << "' -> High performance (system-wide, restored after this run; active: "
+                      << win::activePowerScheme() << ")\n";
+        } else {
+            std::cout << "Power boost unavailable, continuing without\n";
+        }
+    }
+    ~PowerBoostGuard() {
+        if (!active_) {
+            return;
+        }
+        win::endPowerBoost(state_);
+        std::cout << "Power scheme restored: " << win::activePowerScheme() << '\n';
+    }
+    PowerBoostGuard(const PowerBoostGuard&) = delete;
+    PowerBoostGuard& operator=(const PowerBoostGuard&) = delete;
+
+private:
+    win::PowerBoostState state_;
+    bool active_ = false;
 };
 
 class Application {
@@ -212,6 +246,7 @@ private:
                 settings_.syntheticSweep = false;
             }
             else if (argument == "--sweep") settings_.syntheticSweep = true;
+            else if (argument == "--boost-power") settings_.boostPower = true;
             else if (argument == "--turbo") {
                 const std::string value = requireValue(arguments, i);
                 if (value == "on" || value == "true" || value == "1") settings_.syntheticTurbo = true;
@@ -592,6 +627,7 @@ private:
         if (!std::filesystem::is_regular_file(settings_.imagePath)) {
             throw std::runtime_error("Image does not exist: " + settings_.imagePath.string());
         }
+        PowerBoostGuard powerBoost(settings_.boostPower);
         const Image image = win::decodeImageFile(settings_.imagePath);
         auto engine = ensureEngine();
         const auto devices = engine->availableDevices();
@@ -649,6 +685,7 @@ private:
         if (devices.empty()) {
             throw std::runtime_error("No OpenVINO devices available");
         }
+        PowerBoostGuard powerBoost(settings_.boostPower);
         // Size ladder with a non-aligned reference (1000) to expose edge losses
         // against the aligned neighbour 1024.
         const std::vector<std::uint64_t> sweepSizes{512, 1000, 1024, 2048, 4096};
@@ -732,6 +769,8 @@ private:
                          "[8] Toggle NPU background mode and delay\n"
                          "[9] Synthetic INT8 peak test (Sweep oder Einzelgröße)\n"
                          "[P] Show/switch power scheme\n"
+                         "[T] Toggle power boost for runs (currently "
+                         << (settings_.boostPower ? "on" : "off") << ")\n"
                          "[B] Start benchmark\n"
                          "[U] Open Windows Update\n"
                          "[Q] Quit\n"
@@ -820,6 +859,10 @@ private:
                         continue;
                     }
                     changePowerScheme();
+                } else if (command == "t" || command == "T") {
+                    settings_.boostPower = !settings_.boostPower;
+                    std::cout << "Power boost for benchmark runs: "
+                              << (settings_.boostPower ? "on" : "off") << '\n';
                 } else if (command == "b" || command == "B") runBenchmark();
                 else if (command == "u" || command == "U") win::openWindowsUpdate();
                 else if (command == "q" || command == "Q") return 0;
@@ -839,9 +882,9 @@ private:
                      "  --benchmark [--model all] [--matrix recommended|all|single|hetero|parallel]\n"
                      "              [--image path] [--iterations 20] [--warmup 3]\n"
                      "              [--flops <gflops>] [--background] [--background-delay-ms 10]\n"
-                     "              [--output prefix]\n"
+                     "              [--output prefix] [--boost-power]\n"
                      "  --synthetic [--sweep] [--size 4096] [--device all|CPU|GPU|NPU]\n"
-                     "              [--iterations 20] [--warmup 3] [--turbo on|off]\n"
+                     "              [--iterations 20] [--warmup 3] [--turbo on|off] [--boost-power]\n"
                      "  --power-scheme <high-performance|balanced|power-saver>\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
@@ -859,6 +902,10 @@ private:
                      "--power-scheme switches the Windows power scheme system-wide\n"
                      "(asks for confirmation); CPU/GPU clocks are not toggleable via\n"
                      "OpenVINO, the power scheme is their lever.\n"
+                     "--boost-power (menu T) temporarily switches to High performance for\n"
+                     "a benchmark/synthetic run and restores the previous scheme afterwards\n"
+                     "(GUID-exact, also on error and via Ctrl+C handler). System-wide\n"
+                     "during the run: all other apps get the high-performance scheme too.\n"
                      "Without a command the interactive menu starts. B starts the benchmark.\n";
     }
 };
