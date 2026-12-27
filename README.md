@@ -1,19 +1,50 @@
 # OpenVINO Workbench
 
-Native Windows-Anwendung zum Vergleichen von OpenVINO-Bildmodellen auf CPU, GPU und NPU.
+Native C++20-Anwendung für OpenVINO-Bildbenchmarks auf CPU, GPU und NPU. Die App ist gleichzeitig Benchmark und Enabler für die benötigte Runtime, Modelle und Treiberquellen. Sie benötigt zur Ausführung kein Python.
 
-## Ziel
+## Funktionen
 
-Die Anwendung soll als Benchmark und als Enabler dienen: Sie prüft die vorhandene OpenVINO-Umgebung, lädt fehlende Komponenten aus offiziellen Intel- oder Microsoft-Quellen nach und führt eigene Inferenz-Benchmarks mit Standard- oder benutzereigenen Bildern aus.
+- Systemcheck für OpenVINO, Geräte, Runtime, Modelle und Systemvoraussetzungen
+- Versionsgepinnte OpenVINO-Runtime als portables Intel-Archiv oder alternative WinGet-Installation
+- Offizielle Intel-/Microsoft-Quellen für Bibliotheken, Assistenten für NPU- und Grafiktreiber
+- SHA-256-Prüfung für Archive und Modelle, Authenticode-/Herausgeberprüfung für Installer
+- Frei wählbares Datenverzeichnis; Voreinstellung ist `%LOCALAPPDATA%\OpenVINOWorkbench`
+- Drei statische ONNX-Klassifikationsmodelle: SqueezeNet 1.1, MobileNetV2 und ResNet-101
+- Mitgeliefertes Standardbild oder lokales eigener Bild über den Windows-Dateidialog
+- ImageNet-Vorverarbeitung und Top-5-Ausgabe
+- Einzelgeräte, alle geordneten HETERO-Permutationen und ein eigener paralleler Scheduler
+- NPU-Hintergrundmodus mit niedriger Prozesspriorität, Efficiency-/Latency-Einstellung, deaktiviertem Turbo und optionaler Pause
+- Ergebnisanzeige sowie JSON- und CSV-Export
 
-## Geplante Architektur
+## Wichtiger Status
 
-- C++20 mit Win32 und Windows Imaging Component (WIC)
-- OpenVINO C++ API ohne Python-Laufzeit
-- Versionsgepinnte, app-lokale Runtime und Modelle
-- Assistierte Installation systemweiter Treiber nur nach Benutzerzustimmung
-- Getrennte Auswertung von Einzelgeräten, HETERO-Kombinationen und echter paralleler Ausführung
+Der plattformunabhängige Kern ist mit 13 Tests abgedeckt. Alle drei Modelle wurden zusätzlich mit der echten OpenVINO-2026.3.1-CPU-Runtime erfolgreich kompiliert und ausgeführt.
 
-## Status
+Die Windows-Executable wurde in der Linux-Entwicklungsumgebung **nicht mit MSVC gelinkt oder gestartet**. WIC, WinHTTP, Authenticode, WinGet, die Windows-Bedienung sowie NPU/GPU und NPU-HETERO müssen deshalb noch auf dem Zielnotebook validiert werden. Die aktuelle Oberfläche ist eine native Win32-Konsole, keine grafische Direct2D-Oberfläche. Eine echte Leistungsmessung in Watt ist nicht enthalten.
 
-Das Repository wird zunächst mit dieser README und einer `.gitignore` initialisiert. Die Implementierung erfolgt anschließend auf einem separaten `vibe/`-Branch.
+## Schnellstart nach dem Windows-Build
+
+```bat
+OpenVINOWorkbench.exe --check
+OpenVINOWorkbench.exe --download-runtime
+OpenVINOWorkbench.exe --download-models --model all
+OpenVINOWorkbench.exe --benchmark --model all --matrix recommended --iterations 20 --warmup 3
+```
+
+Ohne Kommandozeilenargumente startet das interaktive Menü. Dort startet `B` den Benchmark, `3` wählt das Standardbild oder ein eigenes Bild und `8` schaltet den NPU-Hintergrundmodus um.
+
+Ein eigener Bildlauf auf ausschließlich der NPU:
+
+```bat
+OpenVINOWorkbench.exe --benchmark --model mobilenetv2 --matrix single --background --background-delay-ms 20 --iterations 100 --image "C:\Pictures\test.jpg"
+```
+
+## Dokumentation
+
+- [Windows-Build](docs/BUILD-WINDOWS.md)
+- [Bedienung und Kommandozeile](docs/USAGE.md)
+- [Architektur](docs/ARCHITECTURE.md)
+- [Benchmark-Methodik](docs/BENCHMARKING.md)
+- [Quellen und Sicherheit](docs/SOURCES-AND-SECURITY.md)
+- [Verifikation und offene Zielplattform-Tests](docs/VERIFICATION.md)
+- [Herkunft der mitgelieferten Assets](assets/PROVENANCE.md)

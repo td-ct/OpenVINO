@@ -1,0 +1,586 @@
+#include "app.hpp"
+
+#include "platform.hpp"
+
+#include <windows.h>
+#include <shlobj.h>
+#include <knownfolders.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cctype>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <ovwb/image.hpp>
+#include <ovwb/postprocessing.hpp>
+#include <ovwb/preprocessing.hpp>
+#include <ovwb/results.hpp>
+#include <ovwb/sha256.hpp>
+
+namespace ovwb {
+namespace {
+
+std::wstring utf8ToWide(const std::string& value) {
+    if (value.empty()) {
+        return {};
+    }
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                                         static_cast<int>(value.size()), nullptr, 0);
+    if (size <= 0) {
+        throw std::runtime_error("Invalid UTF-8 argument");
+    }
+    std::wstring output(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+                        output.data(), size);
+    return output;
+}
+
+std::filesystem::path pathFromUtf8(const std::string& value) {
+    return std::filesystem::path(utf8ToWide(value));
+}
+
+std::filesystem::path moduleDirectory() {
+    std::array<wchar_t, 32768> buffer{};
+    const DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (size == 0 || size >= buffer.size()) {
+        throw std::runtime_error("Cannot determine application directory");
+    }
+    return std::filesystem::path(std::wstring(buffer.data(), size)).parent_path();
+}
+
+std::filesystem::path defaultDataRoot() {
+    PWSTR knownPath = nullptr;
+    const HRESULT result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &knownPath);
+    if (FAILED(result)) {
+        throw std::runtime_error("Cannot determine local application data directory");
+    }
+    std::filesystem::path root(knownPath);
+    CoTaskMemFree(knownPath);
+    return root / L"OpenVINOWorkbench";
+}
+
+std::size_t parseSize(const std::string& value, bool allowZero = false) {
+    std::size_t consumed = 0;
+    const auto parsed = std::stoull(value, &consumed);
+    if (consumed != value.size() || (!allowZero && parsed == 0)) {
+        throw std::invalid_argument("Invalid numeric argument: " + value);
+    }
+    return static_cast<std::size_t>(parsed);
+}
+
+std::string fileNameFromUrl(const std::string& url) {
+    const auto query = url.find('?');
+    const auto end = query == std::string::npos ? url.size() : query;
+    const auto slash = url.rfind('/', end);
+    const auto name = url.substr(slash == std::string::npos ? 0 : slash + 1,
+                                 end - (slash == std::string::npos ? 0 : slash + 1));
+    if (name.empty()) {
+        throw std::runtime_error("URL does not contain a file name");
+    }
+    return name;
+}
+
+struct Settings {
+    std::string command = "interactive";
+    std::string modelSelection = "all";
+    std::string matrix = "recommended";
+    std::string dependencyId;
+    std::filesystem::path resourceRoot;
+    std::filesystem::path dataRoot;
+    std::filesystem::path imagePath;
+    std::filesystem::path outputPrefix;
+    std::size_t iterations = 20;
+    std::size_t warmupIterations = 3;
+    bool background = false;
+    bool imageSelected = false;
+    std::chrono::milliseconds backgroundDelay{0};
+};
+
+class Application {
+public:
+    int run(const std::vector<std::string>& arguments) {
+        parseArguments(arguments);
+        if (settings_.command == "help") {
+            printHelp();
+            return 0;
+        }
+        if (settings_.command == "open-update") {
+            win::openWindowsUpdate();
+            return 0;
+        }
+        initialize();
+        if (settings_.command == "interactive") {
+            return interactive();
+        }
+        if (settings_.command == "check") {
+            systemCheck();
+        } else if (settings_.command == "download-runtime") {
+            installDependency("openvino-runtime-archive");
+        } else if (settings_.command == "download-models") {
+            downloadModels(settings_.modelSelection);
+        } else if (settings_.command == "install") {
+            installDependency(settings_.dependencyId);
+        } else if (settings_.command == "benchmark") {
+            runBenchmark();
+        } else {
+            throw std::invalid_argument("Unknown command: " + settings_.command);
+        }
+        return 0;
+    }
+
+private:
+    Settings settings_;
+    std::vector<ModelDescriptor> models_;
+    std::vector<Dependency> dependencies_;
+    std::filesystem::path standardImage_;
+    std::vector<BenchmarkResult> lastResults_;
+    mutable std::string runtimeKey_;
+
+    void setCommand(const std::string& command) {
+        if (settings_.command != "interactive") {
+            throw std::invalid_argument("Only one command may be specified");
+        }
+        settings_.command = command;
+    }
+
+    static std::string requireValue(const std::vector<std::string>& arguments, std::size_t& index) {
+        if (index + 1 >= arguments.size()) {
+            throw std::invalid_argument("Missing value after " + arguments[index]);
+        }
+        return arguments[++index];
+    }
+
+    void parseArguments(const std::vector<std::string>& arguments) {
+        for (std::size_t i = 0; i < arguments.size(); ++i) {
+            const auto& argument = arguments[i];
+            if (argument == "--help" || argument == "-h") setCommand("help");
+            else if (argument == "--check") setCommand("check");
+            else if (argument == "--download-runtime") setCommand("download-runtime");
+            else if (argument == "--download-models") setCommand("download-models");
+            else if (argument == "--benchmark") setCommand("benchmark");
+            else if (argument == "--open-update") setCommand("open-update");
+            else if (argument == "--install") {
+                setCommand("install");
+                settings_.dependencyId = requireValue(arguments, i);
+            } else if (argument == "--resource-root") settings_.resourceRoot = pathFromUtf8(requireValue(arguments, i));
+            else if (argument == "--data-root") settings_.dataRoot = pathFromUtf8(requireValue(arguments, i));
+            else if (argument == "--image") {
+                settings_.imagePath = pathFromUtf8(requireValue(arguments, i));
+                settings_.imageSelected = true;
+            } else if (argument == "--model") settings_.modelSelection = requireValue(arguments, i);
+            else if (argument == "--matrix") settings_.matrix = requireValue(arguments, i);
+            else if (argument == "--iterations") settings_.iterations = parseSize(requireValue(arguments, i));
+            else if (argument == "--warmup") settings_.warmupIterations = parseSize(requireValue(arguments, i), true);
+            else if (argument == "--background") settings_.background = true;
+            else if (argument == "--background-delay-ms") {
+                settings_.backgroundDelay = std::chrono::milliseconds(parseSize(requireValue(arguments, i), true));
+                settings_.background = true;
+            } else if (argument == "--output") settings_.outputPrefix = pathFromUtf8(requireValue(arguments, i));
+            else throw std::invalid_argument("Unknown argument: " + argument);
+        }
+    }
+
+    static std::filesystem::path absoluteNormalized(const std::filesystem::path& path) {
+        return std::filesystem::absolute(path).lexically_normal();
+    }
+
+    static std::filesystem::path rebase(const std::filesystem::path& path,
+                                        const std::filesystem::path& oldRoot,
+                                        const std::filesystem::path& newRoot) {
+        const auto relative = path.lexically_relative(oldRoot);
+        if (relative.empty() || *relative.begin() == "..") {
+            throw std::runtime_error("Manifest path escapes the resource root: " + path.string());
+        }
+        return (newRoot / relative).lexically_normal();
+    }
+
+    void initialize() {
+        settings_.resourceRoot = absoluteNormalized(
+            settings_.resourceRoot.empty() ? moduleDirectory() : settings_.resourceRoot);
+        settings_.dataRoot = absoluteNormalized(
+            settings_.dataRoot.empty() ? defaultDataRoot() : settings_.dataRoot);
+        std::filesystem::create_directories(settings_.dataRoot);
+        models_ = loadModelCatalog(settings_.resourceRoot / "config" / "models.json");
+        dependencies_ = loadDependencyCatalog(settings_.resourceRoot / "config" / "dependencies.json");
+        for (auto& model : models_) {
+            model.localPath = rebase(model.localPath, settings_.resourceRoot, settings_.dataRoot);
+            model.labelsPath = settings_.resourceRoot / "assets" / model.labelsPath.filename();
+        }
+        for (auto& dependency : dependencies_) {
+            if (dependency.detectionType == "file") {
+                dependency.detectionPath = rebase(dependency.detectionPath, settings_.resourceRoot, settings_.dataRoot);
+            }
+            if (dependency.action == InstallAction::Extract) {
+                dependency.targetPath = rebase(dependency.targetPath, settings_.resourceRoot, settings_.dataRoot);
+            }
+        }
+        standardImage_ = settings_.resourceRoot / "assets" / "standard-image.jpg";
+        if (!settings_.imageSelected) {
+            settings_.imagePath = standardImage_;
+        }
+    }
+
+    const Dependency& findDependency(const std::string& id) const {
+        for (const auto& dependency : dependencies_) {
+            if (dependency.id == id) {
+                return dependency;
+            }
+        }
+        throw std::out_of_range("Unknown dependency: " + id);
+    }
+
+    bool confirm(const std::string& message) const {
+        std::cout << message << " [y/N] " << std::flush;
+        std::string answer;
+        if (!std::getline(std::cin, answer)) {
+            return false;
+        }
+        std::transform(answer.begin(), answer.end(), answer.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return answer == "y" || answer == "yes" || answer == "j" || answer == "ja";
+    }
+
+    std::unique_ptr<IInferenceEngine> ensureEngine() const {
+        std::string expectedVersion;
+        std::string key = "system";
+        const auto& archive = findDependency("openvino-runtime-archive");
+        if (std::filesystem::exists(archive.detectionPath)) {
+            win::configureOpenVinoRuntime(archive.targetPath);
+            expectedVersion = archive.version;
+            key = "archive:" + archive.targetPath.string();
+        } else {
+            const auto& winget = findDependency("openvino-runtime-winget");
+            const auto location = win::findWingetRuntime(winget);
+            if (location) {
+                win::configureOpenVinoRuntime(*location);
+                expectedVersion = winget.version;
+                key = "winget:" + location->string();
+            }
+        }
+        if (!runtimeKey_.empty() && runtimeKey_ != key) {
+            throw std::runtime_error("Runtime change requires an application restart");
+        }
+        auto engine = win::createOpenVinoEngine();
+        if (!expectedVersion.empty()) {
+            const auto actualVersion = win::openVinoRuntimeVersion();
+            if (actualVersion.find(expectedVersion) == std::string::npos) {
+                throw std::runtime_error("OpenVINO version mismatch: expected " + expectedVersion +
+                                         ", loaded " + actualVersion);
+            }
+        }
+        runtimeKey_ = key;
+        return engine;
+    }
+
+    void systemCheck() const {
+        std::cout << "Resource root: " << settings_.resourceRoot << '\n';
+        std::cout << "Data root: " << settings_.dataRoot << '\n';
+        std::vector<std::string> devices;
+        try {
+            auto engine = ensureEngine();
+            devices = engine->availableDevices();
+            std::cout << "OpenVINO version: " << win::openVinoRuntimeVersion() << '\n';
+            std::cout << "Available devices: ";
+            for (const auto& device : devices) std::cout << device << ' ';
+            std::cout << '\n';
+        } catch (const std::exception& error) {
+            std::cout << "OpenVINO is not ready: " << error.what() << '\n';
+        }
+        for (const auto& dependency : dependencies_) {
+            bool detected = false;
+            try {
+                detected = win::dependencyDetected(dependency, devices);
+            } catch (const std::exception& error) {
+                std::cout << dependency.id << ": detection error: " << error.what() << '\n';
+                continue;
+            }
+            std::cout << dependency.id << " [" << toString(dependency.scope) << "/"
+                      << toString(dependency.action) << "]: "
+                      << (detected ? "found" : "missing or not verified") << '\n';
+        }
+        for (const auto& model : models_) {
+            std::cout << model.id << ": "
+                      << (std::filesystem::exists(model.localPath) ? "downloaded" : "not downloaded")
+                      << " (" << model.localPath << ")\n";
+        }
+    }
+
+    void downloadArtifact(const Artifact& artifact, const std::filesystem::path& destination) const {
+        std::cout << "Download: " << artifact.url << "\nDestination: " << destination << '\n';
+        win::WinHttpDownloader downloader;
+        downloader.download({artifact.url, destination, artifact.sha256, artifact.sizeBytes});
+    }
+
+    void installDependency(const std::string& id) const {
+        const auto& dependency = findDependency(id);
+        if (dependency.action == InstallAction::OpenPage) {
+            std::cout << "Opening official page for " << dependency.displayName << '\n';
+            win::openInBrowser(dependency.landingPage);
+            return;
+        }
+        if (!confirm("Install/download " + dependency.displayName + " (" + toString(dependency.scope) + ")?")) {
+            std::cout << "Cancelled\n";
+            return;
+        }
+        if (dependency.action == InstallAction::Winget) {
+            win::runWingetInstall(dependency.wingetId);
+            return;
+        }
+        if (dependency.artifact.url.empty()) {
+            throw std::runtime_error("Dependency has no downloadable artifact: " + id);
+        }
+        const auto destination = settings_.dataRoot / "downloads" / fileNameFromUrl(dependency.artifact.url);
+        downloadArtifact(dependency.artifact, destination);
+        if (dependency.action == InstallAction::Installer) {
+            std::string subject;
+            if (!win::verifyAuthenticode(destination, dependency.expectedPublisher, subject)) {
+                throw std::runtime_error("Authenticode publisher verification failed. Subject: " + subject);
+            }
+            std::cout << "Verified publisher: " << subject << '\n';
+            win::runInstaller(destination);
+        } else if (dependency.action == InstallAction::Extract) {
+            win::extractArchive(destination, dependency.targetPath);
+        }
+        std::cout << "Completed: " << dependency.displayName << '\n';
+    }
+
+    std::vector<ModelDescriptor> selectModels(const std::string& selection) const {
+        if (selection == "all") {
+            return models_;
+        }
+        if (selection == "simple" || selection == "medium" || selection == "heavy") {
+            std::vector<ModelDescriptor> selected;
+            for (const auto& model : models_) {
+                if (toString(model.tier) == selection) {
+                    selected.push_back(model);
+                }
+            }
+            return selected;
+        }
+        return {findModel(models_, selection)};
+    }
+
+    void downloadModels(const std::string& selection) const {
+        const auto selected = selectModels(selection);
+        if (selected.empty()) {
+            throw std::runtime_error("No models selected");
+        }
+        std::uint64_t totalBytes = 0;
+        for (const auto& model : selected) totalBytes += model.artifact.sizeBytes;
+        if (!confirm("Download " + std::to_string(selected.size()) + " model(s), approximately " +
+                     std::to_string(totalBytes / (1024 * 1024)) + " MiB?")) {
+            std::cout << "Cancelled\n";
+            return;
+        }
+        for (const auto& model : selected) {
+            bool valid = false;
+            if (std::filesystem::is_regular_file(model.localPath) &&
+                std::filesystem::file_size(model.localPath) == model.artifact.sizeBytes) {
+                valid = sha256File(model.localPath) == model.artifact.sha256;
+            }
+            if (valid) {
+                std::cout << "Already verified: " << model.id << '\n';
+                continue;
+            }
+            downloadArtifact(model.artifact, model.localPath);
+            std::cout << "Verified: " << model.id << '\n';
+        }
+    }
+
+    std::vector<DeviceCombination> makeCombinations(const std::vector<std::string>& devices) const {
+        std::vector<DeviceCombination> combinations;
+        if (settings_.matrix == "recommended") combinations = recommendedCombinations(devices);
+        else if (settings_.matrix == "single") combinations = singleDeviceCombinations(devices);
+        else if (settings_.matrix == "hetero") combinations = heteroPermutations(devices);
+        else if (settings_.matrix == "parallel") combinations = parallelCombinations(devices);
+        else if (settings_.matrix == "all") {
+            combinations = singleDeviceCombinations(devices);
+            auto hetero = heteroPermutations(devices);
+            combinations.insert(combinations.end(), hetero.begin(), hetero.end());
+            auto parallel = parallelCombinations(devices);
+            combinations.insert(combinations.end(), parallel.begin(), parallel.end());
+        } else {
+            throw std::invalid_argument("Unknown matrix: " + settings_.matrix);
+        }
+        if (settings_.background) {
+            combinations.erase(std::remove_if(combinations.begin(), combinations.end(), [](const auto& combination) {
+                return combination.mode != ExecutionMode::Single || combination.devices.front() != "NPU";
+            }), combinations.end());
+        }
+        return combinations;
+    }
+
+    static void printResult(const BenchmarkResult& result) {
+        std::cout << std::fixed << std::setprecision(2);
+        std::cout << (result.success ? "OK   " : "FAIL ") << result.modelId << " | "
+                  << toString(result.combination.mode) << " | " << result.combination.displayName() << '\n';
+        if (!result.success) {
+            std::cout << "     " << result.error << '\n';
+            return;
+        }
+        std::cout << "     compile " << result.compileMs << " ms | mean " << result.latency.meanMs
+                  << " ms | median " << result.latency.medianMs << " ms | p95 " << result.latency.p95Ms
+                  << " ms | " << result.throughputFps << " FPS\n";
+        if (!result.predictions.empty()) {
+            std::cout << "     Top-1: " << result.predictions.front().label << " ("
+                      << result.predictions.front().probability * 100.0 << "%)\n";
+        }
+    }
+
+    void runBenchmark() {
+        const auto selectedModels = selectModels(settings_.modelSelection);
+        if (selectedModels.empty()) {
+            throw std::runtime_error("No models selected");
+        }
+        for (const auto& model : selectedModels) {
+            if (!std::filesystem::is_regular_file(model.localPath)) {
+                throw std::runtime_error("Model is missing: " + model.localPath.string() +
+                                         ". Run --download-models first.");
+            }
+        }
+        if (!std::filesystem::is_regular_file(settings_.imagePath)) {
+            throw std::runtime_error("Image does not exist: " + settings_.imagePath.string());
+        }
+        const Image image = win::decodeImageFile(settings_.imagePath);
+        auto engine = ensureEngine();
+        const auto devices = engine->availableDevices();
+        const auto combinations = makeCombinations(devices);
+        if (combinations.empty()) {
+            throw std::runtime_error("No matching device combinations. Check the system check output.");
+        }
+        std::cout << "Image: " << settings_.imagePath << "\nModels: " << selectedModels.size()
+                  << " | configurations per model: " << combinations.size()
+                  << " | iterations: " << settings_.iterations
+                  << " | warmup: " << settings_.warmupIterations << '\n';
+        struct BackgroundGuard {
+            ~BackgroundGuard() { win::setBackgroundExecution(false); }
+        } guard;
+        win::setBackgroundExecution(settings_.background);
+        lastResults_.clear();
+        for (const auto& model : selectedModels) {
+            const auto labels = loadLabels(model.labelsPath);
+            const auto input = makeNormalizedNchw(image, model.preprocessing);
+            BenchmarkRunner runner(*engine, labels);
+            for (const auto& combination : combinations) {
+                BenchmarkOptions options;
+                options.iterations = settings_.iterations;
+                options.warmupIterations = settings_.warmupIterations;
+                options.background = settings_.background;
+                options.backgroundDelay = settings_.backgroundDelay;
+                auto result = runner.run(model, input, combination, options);
+                printResult(result);
+                lastResults_.push_back(std::move(result));
+            }
+        }
+        const auto prefix = settings_.outputPrefix.empty()
+            ? settings_.dataRoot / "results" / "last-benchmark"
+            : settings_.outputPrefix;
+        writeResultsJson(std::filesystem::path(prefix.string() + ".json"), lastResults_,
+                         win::openVinoRuntimeVersion(), settings_.imagePath.string());
+        writeResultsCsv(std::filesystem::path(prefix.string() + ".csv"), lastResults_);
+        std::cout << "Results: " << prefix.string() << ".json and .csv\n";
+    }
+
+    int interactive() {
+        std::cout << "OpenVINO Workbench - native C++ benchmark and enabler\n";
+        while (true) {
+            std::cout << "\n[1] System check\n"
+                         "[2] Download runtime and selected models\n"
+                         "[3] Select standard or own image\n"
+                         "[4] Select model (all/simple/medium/heavy/id)\n"
+                         "[5] Select matrix (recommended/all/single/hetero/parallel)\n"
+                         "[6] Set iterations and warmup\n"
+                         "[7] Install dependency or open driver page\n"
+                         "[8] Toggle NPU background mode and delay\n"
+                         "[B] Start benchmark\n"
+                         "[U] Open Windows Update\n"
+                         "[Q] Quit\n"
+                         "> " << std::flush;
+            std::string command;
+            if (!std::getline(std::cin, command)) {
+                return 0;
+            }
+            try {
+                if (command == "1") systemCheck();
+                else if (command == "2") {
+                    installDependency("openvino-runtime-archive");
+                    downloadModels(settings_.modelSelection);
+                } else if (command == "3") {
+                    std::cout << "[S] Standard image, [O] Own image: " << std::flush;
+                    std::string choice;
+                    std::getline(std::cin, choice);
+                    if (choice == "s" || choice == "S") settings_.imagePath = standardImage_;
+                    else if (choice == "o" || choice == "O") {
+                        const auto selected = win::chooseImageFile();
+                        if (selected) settings_.imagePath = *selected;
+                    }
+                    std::cout << "Image: " << settings_.imagePath << '\n';
+                } else if (command == "4") {
+                    std::cout << "Model selection: " << std::flush;
+                    std::getline(std::cin, settings_.modelSelection);
+                    selectModels(settings_.modelSelection);
+                } else if (command == "5") {
+                    std::cout << "Matrix: " << std::flush;
+                    std::getline(std::cin, settings_.matrix);
+                } else if (command == "6") {
+                    std::string value;
+                    std::cout << "Iterations: " << std::flush;
+                    std::getline(std::cin, value);
+                    settings_.iterations = parseSize(value);
+                    std::cout << "Warmup: " << std::flush;
+                    std::getline(std::cin, value);
+                    settings_.warmupIterations = parseSize(value, true);
+                } else if (command == "7") {
+                    std::cout << "Dependency id: " << std::flush;
+                    std::string id;
+                    std::getline(std::cin, id);
+                    installDependency(id);
+                } else if (command == "8") {
+                    settings_.background = !settings_.background;
+                    if (settings_.background) {
+                        std::cout << "Delay between inferences in ms: " << std::flush;
+                        std::string value;
+                        std::getline(std::cin, value);
+                        settings_.backgroundDelay = std::chrono::milliseconds(parseSize(value, true));
+                    }
+                    std::cout << "NPU background mode: " << (settings_.background ? "on" : "off") << '\n';
+                } else if (command == "b" || command == "B") runBenchmark();
+                else if (command == "u" || command == "U") win::openWindowsUpdate();
+                else if (command == "q" || command == "Q") return 0;
+                else std::cout << "Unknown menu command\n";
+            } catch (const std::exception& error) {
+                std::cout << "Error: " << error.what() << '\n';
+            }
+        }
+    }
+
+    static void printHelp() {
+        std::cout << "OpenVINO Workbench\n\n"
+                     "  --check\n"
+                     "  --download-runtime\n"
+                     "  --download-models [--model all|simple|medium|heavy|id]\n"
+                     "  --install <dependency-id>\n"
+                     "  --benchmark [--model all] [--matrix recommended|all|single|hetero|parallel]\n"
+                     "              [--image path] [--iterations 20] [--warmup 3]\n"
+                     "              [--background] [--background-delay-ms 10] [--output prefix]\n"
+                     "  --open-update\n\n"
+                     "General options: --resource-root <dir> --data-root <dir>\n"
+                     "Without a command the interactive menu starts. B starts the benchmark.\n";
+    }
+};
+
+}
+
+int runApplication(const std::vector<std::string>& arguments) {
+    return Application().run(arguments);
+}
+
+}

@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "source": "ONNX Model Zoo, validated vision classification models",
+  "sourcePage": "https://github.com/onnx/models/tree/main/validated/vision/classification",
+  "models": [
+    {
+      "id": "squeezenet1.1",
+      "displayName": "SqueezeNet 1.1 (einfach)",
+      "tier": "simple",
+      "task": "classification",
+      "artifact": {
+        "url": "https://media.githubusercontent.com/media/onnx/models/main/validated/vision/classification/squeezenet/model/squeezenet1.1-7.onnx",
+        "sha256": "1eeff551a67ae8d565ca33b572fc4b66e3ef357b0eb2863bb9ff47a918cc4088",
+        "sizeBytes": 4956208
+      },
+      "localPath": "../models/squeezenet1.1-7.onnx",
+      "labelsPath": "../assets/imagenet-synset.txt",
+      "preprocessing": {
+        "resizeShortestSide": 256,
+        "cropWidth": 224,
+        "cropHeight": 224,
+        "mean": [0.485, 0.456, 0.406],
+        "stddev": [0.229, 0.224, 0.225]
+      }
+    },
+    {
+      "id": "mobilenetv2",
+      "displayName": "MobileNetV2 (mittel)",
+      "tier": "medium",
+      "task": "classification",
+      "artifact": {
+        "url": "https://media.githubusercontent.com/media/onnx/models/main/validated/vision/classification/mobilenet/model/mobilenetv2-12.onnx",
+        "sha256": "c0c3f76d93fa3fd6580652a45618618a220fced18babf65774ed169de0432ad5",
+        "sizeBytes": 13964571
+      },
+      "localPath": "../models/mobilenetv2-12.onnx",
+      "labelsPath": "../assets/imagenet-synset.txt",
+      "preprocessing": {
+        "resizeShortestSide": 256,
+        "cropWidth": 224,
+        "cropHeight": 224,
+        "mean": [0.485, 0.456, 0.406],
+        "stddev": [0.229, 0.224, 0.225]
+      }
+    },
+    {
+      "id": "resnet101",
+      "displayName": "ResNet-101 (schwer)",
+      "tier": "heavy",
+      "task": "classification",
+      "artifact": {
+        "url": "https://media.githubusercontent.com/media/onnx/models/main/validated/vision/classification/resnet/model/resnet101-v1-7.onnx",
+        "sha256": "760702f6ec0138f71ebac66f4e95d1c72dc9267a8544f4d4667a53075fd0497c",
+        "sizeBytes": 178914043
+      },
+      "localPath": "../models/resnet101-v1-7.onnx",
+      "labelsPath": "../assets/imagenet-synset.txt",
+      "preprocessing": {
+        "resizeShortestSide": 256,
+        "cropWidth": 224,
+        "cropHeight": 224,
+        "mean": [0.485, 0.456, 0.406],
+        "stddev": [0.229, 0.224, 0.225]
+      }
+    }
+  ]
+}

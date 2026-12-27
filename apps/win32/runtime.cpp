@@ -1,0 +1,58 @@
+#include "platform.hpp"
+
+#include <windows.h>
+
+#include <stdexcept>
+#include <vector>
+
+namespace ovwb::win {
+namespace {
+
+std::vector<DWORD> directoryCookies;
+HMODULE runtimeModule = nullptr;
+std::filesystem::path loadedRoot;
+
+}
+
+void configureOpenVinoRuntime(const std::filesystem::path& runtimeRoot) {
+    if (runtimeModule) {
+        if (loadedRoot != runtimeRoot) {
+            throw std::runtime_error("A different OpenVINO runtime is already loaded");
+        }
+        return;
+    }
+    if (!std::filesystem::is_directory(runtimeRoot)) {
+        throw std::runtime_error("OpenVINO runtime directory does not exist: " + runtimeRoot.string());
+    }
+    if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS)) {
+        throw std::runtime_error("SetDefaultDllDirectories failed");
+    }
+    std::filesystem::path openVinoDll;
+    const auto addDirectory = [](const std::filesystem::path& directory) {
+        const DWORD cookie = AddDllDirectory(directory.wstring().c_str());
+        if (cookie == 0) {
+            throw std::runtime_error("AddDllDirectory failed for " + directory.string());
+        }
+        directoryCookies.push_back(cookie);
+    };
+    addDirectory(runtimeRoot);
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(runtimeRoot)) {
+        if (entry.is_directory()) {
+            addDirectory(entry.path());
+        } else if (entry.path().filename() == "openvino.dll") {
+            openVinoDll = entry.path();
+        }
+    }
+    if (openVinoDll.empty()) {
+        throw std::runtime_error("openvino.dll was not found below " + runtimeRoot.string());
+    }
+    runtimeModule = LoadLibraryExW(openVinoDll.wstring().c_str(), nullptr,
+                                   LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                   LOAD_LIBRARY_SEARCH_USER_DIRS);
+    if (!runtimeModule) {
+        throw std::runtime_error("LoadLibraryEx(openvino.dll) failed with error " + std::to_string(GetLastError()));
+    }
+    loadedRoot = runtimeRoot;
+}
+
+}

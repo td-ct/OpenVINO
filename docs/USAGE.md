@@ -1,0 +1,89 @@
+# Bedienung
+
+## Interaktives Menü
+
+Ohne Argumente startet die native Konsole ein Menü:
+
+| Taste | Funktion |
+|---|---|
+| `1` | System-, Geräte-, Runtime- und Modellcheck |
+| `2` | Runtime und ausgewählte Modelle herunterladen |
+| `3` | Standardbild oder eigenes Bild über den Windows-Dialog auswählen |
+| `4` | `all`, `simple`, `medium`, `heavy` oder eine Modell-ID auswählen |
+| `5` | `recommended`, `all`, `single`, `hetero` oder `parallel` auswählen |
+| `6` | Iterationen und Warmup setzen |
+| `7` | Dependency installieren oder offizielle Treiberseite öffnen |
+| `8` | NPU-Hintergrundmodus und Pause zwischen Inferenzen einstellen |
+| `B` | Benchmark mit den aktuellen Einstellungen starten |
+| `U` | Windows Update öffnen |
+| `Q` | Beenden |
+
+Eigene Bilder bleiben lokal. Die App lädt sie nicht auf einen Server hoch.
+
+## Kommandozeile
+
+```text
+--check
+--download-runtime
+--download-models [--model all|simple|medium|heavy|id]
+--install <dependency-id>
+--benchmark [Optionen]
+--open-update
+--help
+```
+
+Allgemeine Optionen:
+
+```text
+--resource-root <verzeichnis>
+--data-root <verzeichnis>
+--image <bilddatei>
+--model <auswahl>
+--matrix <recommended|all|single|hetero|parallel>
+--iterations <anzahl>
+--warmup <anzahl>
+--background
+--background-delay-ms <millisekunden>
+--output <dateipraefix>
+```
+
+## Dependency-IDs
+
+- `openvino-runtime-archive`: empfohlenes portables Intel-Archiv 2026.3.1
+- `openvino-runtime-winget`: WinGet-Alternative 2026.3.0
+- `vc-redist-x64`: gepinntes Microsoft Visual C++ Redistributable
+- `intel-npu-driver`: offizielle Intel-NPU-Treiberseite
+- `intel-graphics-driver`: offizielle Intel-Grafiktreiberseite
+
+Installer und WinGet erfordern eine zusätzliche Bestätigung. Treiber können Administratorrechte und einen Neustart erfordern.
+
+## Matrizen
+
+Bei CPU, GPU und NPU enthält `all` pro Modell 19 Konfigurationen:
+
+- 3 Einzelgeräteläufe
+- 12 geordnete HETERO-Kombinationen aus Paaren und Tripeln
+- 4 parallele Kombinationen aus Paaren und dem Tripel
+
+`recommended` enthält bei allen drei Geräten fünf Läufe: NPU allein sowie NPU+GPU und NPU+GPU+CPU jeweils als HETERO und parallel.
+
+## Modelle und Speicherbedarf
+
+| ID | Stufe | Dateigröße |
+|---|---|---:|
+| `squeezenet1.1` | einfach | 4.956.208 Bytes |
+| `mobilenetv2` | mittel | 13.964.571 Bytes |
+| `resnet101` | schwer | 178.914.043 Bytes |
+
+Alle drei zusammen sind etwa 198 MB. Das OpenVINO-Archiv ist etwa 208 MB groß. Vor dem Heavy-Lauf sollten ausreichend Speicher und Festplattenplatz vorhanden sein.
+
+## Ergebnisse
+
+Standardmäßig schreibt die App:
+
+```text
+%LOCALAPPDATA%\OpenVINOWorkbench\results\last-benchmark.json
+%LOCALAPPDATA%\OpenVINOWorkbench\results\last-benchmark.csv
+```
+
+JSON enthält alle Top-5-Vorhersagen und vollständigen Zeitwerte. CSV eignet sich für Tabellenkalkulationen. `--output "D:\results\lauf1"` ändert das Dateipräfix.
