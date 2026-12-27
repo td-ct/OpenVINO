@@ -1,6 +1,8 @@
 #include "platform.hpp"
 
-#include <windows.h>
+#include "process.hpp"
+#include "text.hpp"
+
 #include <shellapi.h>
 
 #include <algorithm>
@@ -13,21 +15,25 @@
 namespace ovwb::win {
 namespace {
 
-struct ProcessResult {
-    DWORD exitCode = 1;
-    std::string output;
-};
-
-std::wstring utf8ToWide(const std::string& value) {
-    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-                                         static_cast<int>(value.size()), nullptr, 0);
-    if (size <= 0) {
-        throw std::runtime_error("Invalid UTF-8 text");
+bool registryDependencyDetected(const Dependency& dependency) {
+    std::wstring path = dependency.detectionPath.wstring();
+    const std::wstring root = L"HKLM\\";
+    if (!path.starts_with(root)) {
+        return false;
     }
-    std::wstring output(static_cast<std::size_t>(size), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
-                        output.data(), size);
-    return output;
+    path = path.substr(root.size());
+    std::array<wchar_t, 256> version{};
+    DWORD size = static_cast<DWORD>(version.size() * sizeof(wchar_t));
+    const LONG status = RegGetValueW(HKEY_LOCAL_MACHINE, path.c_str(), L"Version", RRF_RT_REG_SZ,
+                                     nullptr, version.data(), &size);
+    if (status != ERROR_SUCCESS) {
+        return false;
+    }
+    const std::wstring installedWide(version.data());
+    const std::string installed = wideToUtf8(installedWide);
+    return versionAtLeast(installed, dependency.version);
+}
+
 }
 
 std::wstring quote(const std::wstring& value) {
@@ -87,7 +93,7 @@ ProcessResult runProcess(const std::wstring& application, const std::wstring& ar
             CloseHandle(readPipe);
         }
         throw std::runtime_error("CreateProcess failed with error " + std::to_string(GetLastError()) +
-                                 " for " + std::string(application.begin(), application.end()));
+                                 " for " + wideToUtf8(application));
     }
     ProcessResult result;
     if (captureOutput) {
@@ -142,34 +148,6 @@ bool versionAtLeast(const std::string& installed, const std::string& required) {
         }
     }
     return true;
-}
-
-bool registryDependencyDetected(const Dependency& dependency) {
-    std::wstring path = dependency.detectionPath.wstring();
-    const std::wstring root = L"HKLM\\";
-    if (!path.starts_with(root)) {
-        return false;
-    }
-    path = path.substr(root.size());
-    std::array<wchar_t, 256> version{};
-    DWORD size = static_cast<DWORD>(version.size() * sizeof(wchar_t));
-    const LONG status = RegGetValueW(HKEY_LOCAL_MACHINE, path.c_str(), L"Version", RRF_RT_REG_SZ,
-                                     nullptr, version.data(), &size);
-    if (status != ERROR_SUCCESS) {
-        return false;
-    }
-    const std::wstring installedWide(version.data());
-    const std::string installed(installedWide.begin(), installedWide.end());
-    return versionAtLeast(installed, dependency.version);
-}
-
-std::string lowercase(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return value;
-}
-
 }
 
 void extractArchive(const std::filesystem::path& archive, const std::filesystem::path& targetDirectory) {

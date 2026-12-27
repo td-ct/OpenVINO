@@ -1,0 +1,172 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "installDir": "${sourceDir}/out/install/${presetName}",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl.exe",
+        "CMAKE_CXX_COMPILER": "cl.exe",
+        "OVWB_BUILD_TESTS": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "core-only-base",
+      "hidden": true,
+      "inherits": "windows-base",
+      "cacheVariables": {
+        "OVWB_WITH_OPENVINO": "OFF"
+      }
+    },
+    {
+      "name": "full-base",
+      "hidden": true,
+      "inherits": "windows-base",
+      "cacheVariables": {
+        "OVWB_WITH_OPENVINO": "ON",
+        "OpenVINO_DIR": "$env{OpenVINO_DIR}"
+      }
+    },
+    {
+      "name": "x64-debug",
+      "displayName": "x64 Debug (core only)",
+      "inherits": "core-only-base",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "x64-release",
+      "displayName": "x64 Release (core only)",
+      "inherits": "core-only-base",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "x64-debug-full",
+      "displayName": "x64 Debug (full, requires OpenVINO_DIR env var)",
+      "inherits": "full-base",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "x64-release-full",
+      "displayName": "x64 Release (full, requires OpenVINO_DIR env var)",
+      "inherits": "full-base",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "x86-debug",
+      "displayName": "x86 Debug (core only)",
+      "inherits": "core-only-base",
+      "architecture": {
+        "value": "x86",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "x86-release",
+      "displayName": "x86 Release (core only)",
+      "inherits": "core-only-base",
+      "architecture": {
+        "value": "x86",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "x64-debug",
+      "configurePreset": "x64-debug"
+    },
+    {
+      "name": "x64-release",
+      "configurePreset": "x64-release"
+    },
+    {
+      "name": "x64-debug-full",
+      "configurePreset": "x64-debug-full"
+    },
+    {
+      "name": "x64-release-full",
+      "configurePreset": "x64-release-full"
+    },
+    {
+      "name": "x86-debug",
+      "configurePreset": "x86-debug"
+    },
+    {
+      "name": "x86-release",
+      "configurePreset": "x86-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "x64-debug",
+      "configurePreset": "x64-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "x64-release",
+      "configurePreset": "x64-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "x64-debug-full",
+      "configurePreset": "x64-debug-full",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "x64-release-full",
+      "configurePreset": "x64-release-full",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

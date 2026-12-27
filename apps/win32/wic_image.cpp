@@ -1,5 +1,6 @@
 #include "platform.hpp"
 
+#define NOMINMAX
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>

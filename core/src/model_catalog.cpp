@@ -68,8 +68,8 @@ Preprocessing parsePreprocessing(const Json& value) {
     if (preprocessing.resizeShortestSide == 0 || preprocessing.cropWidth == 0 || preprocessing.cropHeight == 0) {
         throw std::runtime_error("Preprocessing dimensions must be positive");
     }
-    for (const double value : preprocessing.stddev) {
-        if (value <= 0) {
+    for (const double stddev : preprocessing.stddev) {
+        if (stddev <= 0) {
             throw std::runtime_error("Preprocessing standard deviations must be positive");
         }
     }

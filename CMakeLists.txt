@@ -46,6 +46,7 @@ if(WIN32 AND OVWB_WITH_OPENVINO)
         apps/win32/process.cpp
         apps/win32/runtime.cpp
         apps/win32/security.cpp
+        apps/win32/text.cpp
         apps/win32/wic_image.cpp
         apps/win32/winhttp_downloader.cpp
     )

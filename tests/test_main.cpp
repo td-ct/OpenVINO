@@ -25,6 +25,16 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include "platform.hpp"
+#include "process.hpp"
+#include "text.hpp"
+
+#include <array>
+#include <cstdint>
+#include <shellapi.h>
+#endif
+
 namespace {
 
 void check(bool condition, const char* expression, int line) {
@@ -167,7 +177,7 @@ void testManifests() {
     CHECK(dependencies.size() == 5);
     CHECK(dependencies[0].version == "2026.3.1");
     CHECK(dependencies[0].artifact.sizeBytes == 207590029);
-    CHECK(dependencies[0].detectionPath.string().find("runtime/bin/intel64/Release/openvino.dll") != std::string::npos);
+    CHECK(dependencies[0].detectionPath.generic_string().find("runtime/bin/intel64/Release/openvino.dll") != std::string::npos);
     CHECK(dependencies[1].wingetId == "Intel.OpenVINOToolkit.2026.3.0");
     CHECK(dependencies[2].detectionType == "registry");
 }
@@ -318,6 +328,180 @@ void testDownloadValidation() {
     checkThrows([&] { ovwb::validateDownloadRequest(request); });
 }
 
+#ifdef _WIN32
+std::wstring systemDirectoryPath() {
+    std::array<wchar_t, MAX_PATH> buffer{};
+    const UINT length = GetSystemDirectoryW(buffer.data(), static_cast<UINT>(buffer.size()));
+    CHECK(length > 0 && length < buffer.size());
+    return std::wstring(buffer.data(), length);
+}
+
+void testWin32TextConversion() {
+    CHECK(ovwb::win::wideToUtf8(ovwb::win::utf8ToWide("hello")) == "hello");
+    CHECK(ovwb::win::utf8ToWide("").empty());
+    CHECK(ovwb::win::wideToUtf8(L"").empty());
+    // Umlauts must roundtrip as proper UTF-8; narrowing truncation produced invalid bytes here
+    const std::string umlauts = "M\xC3\xBCllerstra\xC3\x9F" "e";
+    const std::wstring wide = ovwb::win::utf8ToWide(umlauts);
+    CHECK(wide == L"M\u00FCllerstra\u00DFe");
+    CHECK(ovwb::win::wideToUtf8(wide) == umlauts);
+    // Emoji outside the BMP (surrogate pair)
+    const std::string emoji = "\xF0\x9F\x98\x80";
+    const std::wstring wideEmoji = ovwb::win::utf8ToWide(emoji);
+    CHECK(wideEmoji.size() == 2);
+    CHECK(ovwb::win::wideToUtf8(wideEmoji) == emoji);
+    checkThrows([] { (void)ovwb::win::utf8ToWide("\xFF\xFE"); });
+    checkThrows([] { (void)ovwb::win::utf8ToWide("abc\xC3"); });
+}
+
+void testWin32Lowercase() {
+    CHECK(ovwb::win::lowercase("AbC-X.Y") == "abc-x.y");
+    CHECK(ovwb::win::lowercase("already").empty() == false);
+    CHECK(ovwb::win::lowercase("").empty());
+}
+
+void testWin32Quoting() {
+    using ovwb::win::quote;
+    CHECK(quote(L"") == L"\"\"");
+    CHECK(quote(L"abc") == L"\"abc\"");
+    CHECK(quote(L"a b") == L"\"a b\"");
+    CHECK(quote(L"a\"b") == L"\"a\\\"b\"");
+    CHECK(quote(L"C:\\") == L"\"C:\\\\\"");
+    // Roundtrip through the real Windows command-line parser
+    const std::vector<std::wstring> arguments{
+        L"plain", L"with space", L"quote\"inside", L"trailing\\", L"C:\\path\\to\\file.txt",
+        L"", L"umlaut-\u00FC", L"back\\slash\"quote"
+    };
+    std::wstring commandLine = quote(L"app.exe");
+    for (const auto& argument : arguments) {
+        commandLine += L' ';
+        commandLine += quote(argument);
+    }
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(commandLine.c_str(), &argc);
+    CHECK(argv != nullptr);
+    CHECK(argc == static_cast<int>(arguments.size()) + 1);
+    CHECK(std::wstring(argv[0]) == L"app.exe");
+    for (int i = 0; i < static_cast<int>(arguments.size()); ++i) {
+        CHECK(arguments[static_cast<std::size_t>(i)] == argv[i + 1]);
+    }
+    LocalFree(argv);
+}
+
+void testWin32VersionComparison() {
+    CHECK((ovwb::win::parseVersion("2026.3.1") == std::vector<unsigned>{2026, 3, 1}));
+    CHECK((ovwb::win::parseVersion("1") == std::vector<unsigned>{1}));
+    CHECK(ovwb::win::parseVersion("").empty());
+    CHECK(ovwb::win::parseVersion("1..2").empty());
+    CHECK(ovwb::win::parseVersion("1.2.x").empty());
+    CHECK(ovwb::win::parseVersion("v2").empty());
+    CHECK(ovwb::win::versionAtLeast("2026.3.1", "2026.3.1"));
+    CHECK(ovwb::win::versionAtLeast("2026.3.1", "2026.3.0"));
+    CHECK(!ovwb::win::versionAtLeast("2026.2.9", "2026.3.0"));
+    CHECK(ovwb::win::versionAtLeast("1.2", "1.2.0"));
+    CHECK(ovwb::win::versionAtLeast("1.2.1", "1.2"));
+    CHECK(!ovwb::win::versionAtLeast("1.2", "1.2.1"));
+    CHECK(ovwb::win::versionAtLeast("abc", "1.0"));
+    CHECK(!ovwb::win::versionAtLeast("", "1.0"));
+}
+
+void testWin32RunProcess() {
+    const std::wstring cmd = systemDirectoryPath() + L"\\cmd.exe";
+    const auto echo = ovwb::win::runProcess(cmd, L"/c echo hello", true);
+    CHECK(echo.exitCode == 0);
+    CHECK(echo.output.find("hello") != std::string::npos);
+    const auto quoted = ovwb::win::runProcess(cmd, L"/c echo " + ovwb::win::quote(L"a b"), true);
+    CHECK(quoted.exitCode == 0);
+    CHECK(quoted.output.find("a b") != std::string::npos);
+    const auto failing = ovwb::win::runProcess(cmd, L"/c exit 7", true);
+    CHECK(failing.exitCode == 7);
+    const auto silent = ovwb::win::runProcess(cmd, L"/c exit 3", false);
+    CHECK(silent.exitCode == 3);
+    CHECK(silent.output.empty());
+    checkThrows([&] { (void)ovwb::win::runProcess(systemDirectoryPath() + L"\\ovwb-missing.exe", L"", true); });
+}
+
+void testWin32DependencyDetection() {
+    ovwb::Dependency fileDependency;
+    fileDependency.detectionType = "file";
+    fileDependency.detectionPath = std::filesystem::path(OVWB_SOURCE_DIR) / "config" / "models.json";
+    CHECK(ovwb::win::dependencyDetected(fileDependency, {}));
+    fileDependency.detectionPath = std::filesystem::path(OVWB_SOURCE_DIR) / "config" / "missing.json";
+    CHECK(!ovwb::win::dependencyDetected(fileDependency, {}));
+
+    ovwb::Dependency deviceDependency;
+    deviceDependency.detectionType = "device";
+    deviceDependency.detectionPath = "NPU";
+    CHECK(ovwb::win::dependencyDetected(deviceDependency, {"GPU", "NPU"}));
+    CHECK(!ovwb::win::dependencyDetected(deviceDependency, {"GPU"}));
+
+    ovwb::Dependency noneDependency;
+    noneDependency.detectionType = "none";
+    CHECK(ovwb::win::dependencyDetected(noneDependency, {}));
+
+    ovwb::Dependency unknownDependency;
+    unknownDependency.detectionType = "bogus";
+    CHECK(!ovwb::win::dependencyDetected(unknownDependency, {}));
+}
+
+struct ComApartment {
+    HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ~ComApartment() {
+        if (SUCCEEDED(result)) {
+            CoUninitialize();
+        }
+    }
+};
+
+void writeLittleEndian(std::ostream& output, std::uint32_t value, int byteCount) {
+    for (int i = 0; i < byteCount; ++i) {
+        output.put(static_cast<char>((value >> (8 * i)) & 0xFF));
+    }
+}
+
+void writeTestBitmap(const std::filesystem::path& path) {
+    // 2x2 24-bit BMP, bottom-up rows padded to 4 bytes:
+    // top-left red, top-right green, bottom-left blue, bottom-right white
+    const std::uint32_t rowSize = 8;
+    const std::uint32_t pixelBytes = rowSize * 2;
+    std::ofstream output(path, std::ios::binary);
+    output.put('B');
+    output.put('M');
+    writeLittleEndian(output, 54 + pixelBytes, 4);
+    writeLittleEndian(output, 0, 4);
+    writeLittleEndian(output, 54, 4);
+    writeLittleEndian(output, 40, 4);
+    writeLittleEndian(output, 2, 4);
+    writeLittleEndian(output, 2, 4);
+    writeLittleEndian(output, 1, 2);
+    writeLittleEndian(output, 24, 2);
+    writeLittleEndian(output, 0, 4);
+    writeLittleEndian(output, pixelBytes, 4);
+    writeLittleEndian(output, 2835, 4);
+    writeLittleEndian(output, 2835, 4);
+    writeLittleEndian(output, 0, 4);
+    writeLittleEndian(output, 0, 4);
+    const unsigned char bottomRow[8] = {255, 0, 0, 255, 255, 255, 0, 0};
+    const unsigned char topRow[8] = {0, 0, 255, 0, 255, 0, 0, 0};
+    output.write(reinterpret_cast<const char*>(bottomRow), 8);
+    output.write(reinterpret_cast<const char*>(topRow), 8);
+}
+
+void testWin32ImageDecoding() {
+    ComApartment com;
+    CHECK(SUCCEEDED(com.result));
+    const auto directory = temporaryDirectory();
+    const auto bmpPath = directory / "test.bmp";
+    writeTestBitmap(bmpPath);
+    const ovwb::Image image = ovwb::win::decodeImageFile(bmpPath);
+    CHECK(image.width == 2 && image.height == 2);
+    const std::vector<std::uint8_t> expected{255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
+    CHECK(image.rgb == expected);
+    checkThrows([&] { (void)ovwb::win::decodeImageFile(directory / "missing.bmp"); });
+    std::filesystem::remove_all(directory);
+}
+#endif
+
 }
 
 int main() {
@@ -334,7 +518,16 @@ int main() {
         {"parallel benchmark", testParallelBenchmark},
         {"benchmark errors and background", testBenchmarkErrorsAndBackground},
         {"result files", testResultFiles},
-        {"download validation", testDownloadValidation}
+        {"download validation", testDownloadValidation},
+#ifdef _WIN32
+        {"win32 text conversion", testWin32TextConversion},
+        {"win32 lowercase", testWin32Lowercase},
+        {"win32 quoting", testWin32Quoting},
+        {"win32 version comparison", testWin32VersionComparison},
+        {"win32 run process", testWin32RunProcess},
+        {"win32 dependency detection", testWin32DependencyDetection},
+        {"win32 image decoding", testWin32ImageDecoding},
+#endif
     };
     int failures = 0;
     for (const auto& [name, test] : tests) {

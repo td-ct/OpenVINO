@@ -1,4 +1,5 @@
 #include "platform.hpp"
+#include "text.hpp"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -25,21 +26,6 @@ struct InternetHandle {
     InternetHandle(const InternetHandle&) = delete;
     InternetHandle& operator=(const InternetHandle&) = delete;
 };
-
-std::wstring utf8ToWide(const std::string& value) {
-    if (value.empty()) {
-        return {};
-    }
-    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-                                         static_cast<int>(value.size()), nullptr, 0);
-    if (size <= 0) {
-        throw std::runtime_error("Invalid UTF-8 URL");
-    }
-    std::wstring output(static_cast<std::size_t>(size), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
-                        output.data(), size);
-    return output;
-}
 
 }
 

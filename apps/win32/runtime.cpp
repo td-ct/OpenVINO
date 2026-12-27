@@ -8,7 +8,7 @@
 namespace ovwb::win {
 namespace {
 
-std::vector<DWORD> directoryCookies;
+std::vector<DLL_DIRECTORY_COOKIE> directoryCookies;
 HMODULE runtimeModule = nullptr;
 std::filesystem::path loadedRoot;
 
@@ -38,7 +38,7 @@ void configureOpenVinoRuntime(const std::filesystem::path& runtimeRoot) {
     const std::string dllName = runtimeDllName();
     std::filesystem::path openVinoDll;
     const auto addDirectory = [](const std::filesystem::path& directory) {
-        const DWORD cookie = AddDllDirectory(directory.wstring().c_str());
+        const DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(directory.wstring().c_str());
         if (cookie == 0) {
             throw std::runtime_error("AddDllDirectory failed for " + directory.string());
         }

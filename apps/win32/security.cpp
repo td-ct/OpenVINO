@@ -1,7 +1,9 @@
 #include "platform.hpp"
+#include "text.hpp"
 
 #include <windows.h>
 #include <wintrust.h>
+#include <softpub.h>
 #include <wincrypt.h>
 
 #include <algorithm>
@@ -26,25 +28,6 @@ struct CertificateHandle {
     PCCERT_CONTEXT value = nullptr;
     ~CertificateHandle() { if (value) CertFreeCertificateContext(value); }
 };
-
-std::string wideToUtf8(const std::wstring& value) {
-    if (value.empty()) {
-        return {};
-    }
-    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-                                         nullptr, 0, nullptr, nullptr);
-    std::string output(static_cast<std::size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-                        output.data(), size, nullptr, nullptr);
-    return output;
-}
-
-std::string lowercase(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return value;
-}
 
 }
 
@@ -94,13 +77,13 @@ bool verifyAuthenticode(const std::filesystem::path& path, const std::string& ex
     if (!certificate.value) {
         return false;
     }
-    const DWORD subjectLength = CertGetNameString(certificate.value, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    const DWORD subjectLength = CertGetNameStringW(certificate.value, CERT_NAME_SIMPLE_DISPLAY_TYPE,
                                                   0, nullptr, nullptr, 0);
     if (subjectLength <= 1) {
         return false;
     }
     std::wstring subject(subjectLength, L'\0');
-    CertGetNameString(certificate.value, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, subject.data(), subjectLength);
+    CertGetNameStringW(certificate.value, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, subject.data(), subjectLength);
     if (!subject.empty() && subject.back() == L'\0') {
         subject.pop_back();
     }
