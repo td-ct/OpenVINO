@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "dependencies": [
+    {
+      "id": "openvino-runtime-archive",
+      "displayName": "OpenVINO Runtime 2026.3.1 (portables Intel-Archiv, empfohlen)",
+      "version": "2026.3.1",
+      "scope": "portable",
+      "action": "extract",
+      "artifact": {
+        "url": "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.3.1/windows/openvino_toolkit_windows_2026.3.1.22476.56d9685302d_x86_64.zip",
+        "sha256": "1f94cd7dd2f3b54fe8f0d3f7f77fe0c7d5ac317aaa65ab352d6cbb0459a978b1",
+        "sizeBytes": 207590029
+      },
+      "landingPage": "https://docs.openvino.ai/2026/get-started/install-openvino/install-openvino-archive-windows.html",
+      "expectedPublisher": "Intel Corporation",
+      "wingetId": "",
+      "detectionType": "file",
+      "detectionPath": "../runtime/openvino_2026.3.1/runtime/bin/intel64/Release/openvino.dll",
+      "targetPath": "../runtime/openvino_2026.3.1"
+    },
+    {
+      "id": "openvino-runtime-winget",
+      "displayName": "OpenVINO Runtime 2026.3.0 (WinGet-Alternative)",
+      "version": "2026.3.0",
+      "scope": "system",
+      "action": "winget",
+      "artifact": null,
+      "landingPage": "https://docs.openvino.ai/2026/get-started/install-openvino/install-openvino-winget.html",
+      "expectedPublisher": "Intel Corporation",
+      "wingetId": "Intel.OpenVINOToolkit.2026.3.0",
+      "detectionType": "package",
+      "detectionPath": "Intel.OpenVINOToolkit.2026.3.0",
+      "targetPath": "."
+    },
+    {
+      "id": "vc-redist-x64",
+      "displayName": "Microsoft Visual C++ 2015-2022 Redistributable x64",
+      "version": "14.44.35211.0",
+      "scope": "system",
+      "action": "installer",
+      "artifact": {
+        "url": "https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe",
+        "sha256": "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b",
+        "sizeBytes": 25635768
+      },
+      "landingPage": "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170",
+      "expectedPublisher": "Microsoft Corporation",
+      "wingetId": "",
+      "detectionType": "registry",
+      "detectionPath": "HKLM\\SOFTWARE\\Wow6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64",
+      "targetPath": "."
+    },
+    {
+      "id": "intel-npu-driver",
+      "displayName": "Intel NPU Driver for Windows",
+      "version": "hardware-specific",
+      "scope": "manual",
+      "action": "openPage",
+      "artifact": null,
+      "landingPage": "https://www.intel.com/content/www/us/en/download/794734/intel-npu-driver-windows.html",
+      "expectedPublisher": "Intel Corporation",
+      "wingetId": "",
+      "detectionType": "device",
+      "detectionPath": "NPU",
+      "targetPath": "."
+    },
+    {
+      "id": "intel-graphics-driver",
+      "displayName": "Intel Graphics Driver / OpenCL",
+      "version": "hardware-specific",
+      "scope": "manual",
+      "action": "openPage",
+      "artifact": null,
+      "landingPage": "https://www.intel.com/content/www/us/en/download/785597/intel-arc-graphics-windows.html",
+      "expectedPublisher": "Intel Corporation",
+      "wingetId": "",
+      "detectionType": "device",
+      "detectionPath": "GPU",
+      "targetPath": "."
+    }
+  ]
+}
