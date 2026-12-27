@@ -9,10 +9,14 @@
 #include <openvino/op/result.hpp>
 #include <openvino/runtime/intel_npu/properties.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -362,6 +366,58 @@ std::size_t parseRequestCount(const std::string& text) {
     return static_cast<std::size_t>(value);
 }
 
+std::string asciiLower(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return value;
+}
+
+bool isTurboPropertyError(const std::string& message) {
+    const std::string lower = asciiLower(message);
+    return lower.find("npu_turbo") != std::string::npos || lower.find("turbo") != std::string::npos;
+}
+
+std::string importedShape(const SyntheticPeakOptions& options) {
+    if (options.irPath.empty()) {
+        return {};
+    }
+    return std::to_string(options.m) + "x" + std::to_string(options.k) + "x" + std::to_string(options.n);
+}
+
+void validateImportedModel(const std::shared_ptr<ov::Model>& model, const SyntheticPeakOptions& options) {
+    if (!model || model->inputs().size() != 1 || model->outputs().size() != 1) {
+        throw std::runtime_error("Imported IR must have exactly one input and one output");
+    }
+    const auto input = model->input();
+    const auto output = model->output();
+    if (input.get_partial_shape().is_dynamic() || output.get_partial_shape().is_dynamic()) {
+        throw std::runtime_error("Imported IR must have static input and output shapes for NPU measurement");
+    }
+    const auto inputShape = input.get_shape();
+    const auto outputShape = output.get_shape();
+    if (inputShape.size() != 2 || outputShape.size() != 2 ||
+        inputShape[0] != options.m || inputShape[1] != options.k ||
+        outputShape[0] != options.m || outputShape[1] != options.n) {
+        throw std::runtime_error("Imported IR input/output shapes do not match --ir-shape MxKxN");
+    }
+    const auto inputType = input.get_element_type();
+    if (inputType != ov::element::f32 && inputType != ov::element::i8 && inputType != ov::element::u8) {
+        throw std::runtime_error("Imported IR input must be FP32, INT8 or UINT8");
+    }
+    std::size_t matmulCount = 0;
+    for (const auto& node : model->get_ops()) {
+        if (std::string(node->get_type_name()) == "MatMul") {
+            ++matmulCount;
+        }
+    }
+    if (matmulCount != options.layers) {
+        throw std::runtime_error("Imported IR contains " + std::to_string(matmulCount) +
+                                 " MatMul nodes; --layers must match this count (currently " +
+                                 std::to_string(options.layers) + ")");
+    }
+}
+
 void fillSyntheticInput(ov::InferRequest& request) {
     auto inputTensor = request.get_input_tensor();
     const std::size_t inputCount = inputTensor.get_size();
@@ -370,6 +426,12 @@ void fillSyntheticInput(ov::InferRequest& request) {
         for (std::size_t i = 0; i < inputCount; ++i) {
             const auto mixed = static_cast<std::uint32_t>(i * 2246822519u);
             inputData[i] = static_cast<std::int8_t>(mixed >> 24);
+        }
+    } else if (inputTensor.get_element_type() == ov::element::u8) {
+        auto* inputData = inputTensor.data<std::uint8_t>();
+        for (std::size_t i = 0; i < inputCount; ++i) {
+            const auto mixed = static_cast<std::uint32_t>(i * 2246822519u);
+            inputData[i] = static_cast<std::uint8_t>(mixed >> 24);
         }
     } else if (inputTensor.get_element_type() == ov::element::f32) {
         auto* inputData = inputTensor.data<float>();
@@ -414,6 +476,272 @@ void runAsyncRound(std::vector<ov::InferRequest>& requests) {
     }
 }
 
+class ScopedEnvironmentVariable {
+public:
+    ScopedEnvironmentVariable(std::string name, const std::string& value) : name_(std::move(name)) {
+        char* previous = nullptr;
+        std::size_t previousSize = 0;
+        if (_dupenv_s(&previous, &previousSize, name_.c_str()) == 0 && previous != nullptr) {
+            previousValue_ = previous;
+            hadPreviousValue_ = true;
+        }
+        std::free(previous);
+        if (_putenv_s(name_.c_str(), value.c_str()) != 0) {
+            throw std::runtime_error("Cannot set environment variable " + name_);
+        }
+    }
+    ~ScopedEnvironmentVariable() {
+        if (hadPreviousValue_) {
+            _putenv_s(name_.c_str(), previousValue_.c_str());
+        } else {
+            _putenv_s(name_.c_str(), "");
+        }
+    }
+    ScopedEnvironmentVariable(const ScopedEnvironmentVariable&) = delete;
+    ScopedEnvironmentVariable& operator=(const ScopedEnvironmentVariable&) = delete;
+
+private:
+    std::string name_;
+    std::string previousValue_;
+    bool hadPreviousValue_ = false;
+};
+
+class ScopedNpuTaskProfiling {
+public:
+    explicit ScopedNpuTaskProfiling(std::filesystem::path reportPath)
+        : reportPath_(std::move(reportPath)) {
+        std::error_code error;
+        std::filesystem::remove(reportPath_, error);
+        variables_.push_back(std::make_unique<ScopedEnvironmentVariable>("NPU_PRINT_PROFILING", "JSON"));
+        variables_.push_back(std::make_unique<ScopedEnvironmentVariable>("NPU_PROFILING_VERBOSITY", "HIGH"));
+        variables_.push_back(std::make_unique<ScopedEnvironmentVariable>(
+            "NPU_PROFILING_OUTPUT_FILE", reportPath_.string()));
+    }
+    ~ScopedNpuTaskProfiling() {
+        while (!variables_.empty()) {
+            variables_.pop_back();
+        }
+        std::error_code error;
+        std::filesystem::remove(reportPath_, error);
+    }
+    ScopedNpuTaskProfiling(const ScopedNpuTaskProfiling&) = delete;
+    ScopedNpuTaskProfiling& operator=(const ScopedNpuTaskProfiling&) = delete;
+
+private:
+    std::filesystem::path reportPath_;
+    std::vector<std::unique_ptr<ScopedEnvironmentVariable>> variables_;
+};
+
+std::filesystem::path precisionReportPath(const ov::InferRequest& request) {
+    std::ostringstream name;
+    name << "ovwb-npu-precision-"
+         << std::chrono::steady_clock::now().time_since_epoch().count() << "-"
+         << reinterpret_cast<std::uintptr_t>(&request) << ".json";
+    return std::filesystem::temp_directory_path() / name.str();
+}
+
+std::string jsonValue(const std::string& line, const std::string& key) {
+    const std::string quotedKey = "\"" + key + "\"";
+    const auto keyPosition = line.find(quotedKey);
+    if (keyPosition == std::string::npos) {
+        return {};
+    }
+    const auto colon = line.find(':', keyPosition + quotedKey.size());
+    if (colon == std::string::npos) {
+        return {};
+    }
+    const auto begin = line.find('"', colon + 1);
+    if (begin == std::string::npos) {
+        return {};
+    }
+    std::string value;
+    bool escaped = false;
+    for (std::size_t i = begin + 1; i < line.size(); ++i) {
+        const char c = line[i];
+        if (c == '"' && !escaped) {
+            break;
+        }
+        value += c;
+        if (c == '\\' && !escaped) {
+            escaped = true;
+        } else {
+            escaped = false;
+        }
+    }
+    return value;
+}
+
+bool isMatmulDpuTask(const std::string& line) {
+    std::string compact;
+    compact.reserve(line.size());
+    for (const unsigned char c : line) {
+        if (!std::isspace(c)) {
+            compact += static_cast<char>(c);
+        }
+    }
+    return compact.find("\"cat\":\"DPU\"") != std::string::npos &&
+           asciiLower(line).find("matmul") != std::string::npos &&
+           line.find("\"Input tensors\"") != std::string::npos;
+}
+
+enum class DpuInputPrecision { int8, floating, other };
+
+DpuInputPrecision classifyDpuInputs(const std::string& inputs) {
+    const auto open = inputs.find('[');
+    const auto close = inputs.rfind(']');
+    if (open == std::string::npos || close == std::string::npos || close <= open) {
+        return DpuInputPrecision::other;
+    }
+    const std::string tensors = inputs.substr(open + 1, close - open - 1);
+    std::size_t start = 0;
+    bool anyTensor = false;
+    bool hasFloating = false;
+    while (start <= tensors.size()) {
+        const auto comma = tensors.find(',', start);
+        const std::string token = tensors.substr(start, comma == std::string::npos
+            ? std::string::npos
+            : comma - start);
+        const auto first = token.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos) {
+            const auto last = token.find_last_not_of(" \t\r\n");
+            const std::string tensor = token.substr(first, last - first + 1);
+            const auto separator = tensor.rfind('x');
+            if (separator == std::string::npos || separator + 1 >= tensor.size()) {
+                return DpuInputPrecision::other;
+            }
+            const std::string type = asciiLower(tensor.substr(separator + 1));
+            anyTensor = true;
+            if (type != "i8" && type != "ui8" && type != "int8" && type != "uint8") {
+                if (type.find('f') != std::string::npos || type.find("bf") != std::string::npos) {
+                    hasFloating = true;
+                } else {
+                    return DpuInputPrecision::other;
+                }
+            }
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    if (!anyTensor) {
+        return DpuInputPrecision::other;
+    }
+    return hasFloating ? DpuInputPrecision::floating : DpuInputPrecision::int8;
+}
+
+bool collectTaskPrecisionEvidence(const std::filesystem::path& reportPath, SyntheticPeakResult& result) {
+    std::ifstream input(reportPath);
+    if (!input) {
+        return false;
+    }
+    std::size_t matmulCount = 0;
+    std::size_t int8Count = 0;
+    std::size_t floatingCount = 0;
+    std::size_t otherCount = 0;
+    std::ostringstream examples;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!isMatmulDpuTask(line)) {
+            continue;
+        }
+        ++matmulCount;
+        const std::string name = jsonValue(line, "name");
+        const std::string inputs = jsonValue(line, "Input tensors");
+        const std::string outputs = jsonValue(line, "Output tensors");
+        switch (classifyDpuInputs(inputs)) {
+        case DpuInputPrecision::int8:
+            ++int8Count;
+            break;
+        case DpuInputPrecision::floating:
+            ++floatingCount;
+            break;
+        case DpuInputPrecision::other:
+            ++otherCount;
+            break;
+        }
+        if (matmulCount <= 2) {
+            if (matmulCount > 1) {
+                examples << ", ";
+            }
+            std::string example = name + " inputs=" + inputs + " outputs=" + outputs;
+            if (example.size() > 180) {
+                example.resize(180);
+            }
+            examples << example;
+        }
+    }
+    if (matmulCount == 0) {
+        return false;
+    }
+    std::ostringstream summary;
+    summary << "DPU MatMul tasks " << int8Count << " INT8-input, " << floatingCount
+            << " floating-input, " << otherCount << " other (output may be dequantized)";
+    if (!examples.str().empty()) {
+        summary << " [" << examples.str() << "]";
+    }
+    result.precisionEvidence = summary.str();
+    result.int8ExecutionVerified = int8Count == matmulCount;
+    return true;
+}
+
+void collectPrecisionEvidence(ov::InferRequest& request, SyntheticPeakResult& result) {
+    result.int8ExecutionVerified = false;
+    try {
+        const auto reportPath = precisionReportPath(request);
+        ScopedNpuTaskProfiling taskProfiling(reportPath);
+        const auto profiling = request.get_profiling_info();
+        if (collectTaskPrecisionEvidence(reportPath, result)) {
+            return;
+        }
+        std::size_t matmulCount = 0;
+        std::size_t int8Count = 0;
+        std::size_t fp16Count = 0;
+        std::size_t otherCount = 0;
+        std::ostringstream examples;
+        for (const auto& info : profiling) {
+            const std::string nodeType = asciiLower(info.node_type);
+            const std::string nodeName = asciiLower(info.node_name);
+            if (nodeType.find("matmul") == std::string::npos && nodeName.find("matmul") == std::string::npos) {
+                continue;
+            }
+            ++matmulCount;
+            const std::string execType = asciiLower(info.exec_type);
+            const bool isFp16 = execType.find("fp16") != std::string::npos ||
+                                execType.find("f16") != std::string::npos;
+            const bool isInt8 = !isFp16 && (execType.find("int8") != std::string::npos ||
+                                            execType.find("i8") != std::string::npos ||
+                                            execType.find("u8") != std::string::npos);
+            if (isInt8) {
+                ++int8Count;
+            } else if (isFp16) {
+                ++fp16Count;
+            } else {
+                ++otherCount;
+            }
+            if (matmulCount <= 3) {
+                if (matmulCount > 1) {
+                    examples << ", ";
+                }
+                examples << info.node_name << "=" << info.exec_type;
+            }
+        }
+        std::ostringstream summary;
+        summary << "MatMul layer profiling " << int8Count << " INT8, " << fp16Count << " FP16, "
+                << otherCount << " other";
+        if (matmulCount == 0) {
+            summary << " (no MatMul entries)";
+        } else if (!examples.str().empty()) {
+            summary << " [" << examples.str() << "]";
+        }
+        summary << " | task report unavailable; exec_type may name only the engine";
+        result.precisionEvidence = summary.str();
+        result.int8ExecutionVerified = matmulCount > 0 && int8Count == matmulCount;
+    } catch (const std::exception& error) {
+        result.precisionEvidence = std::string("profiling unavailable: ") + error.what();
+    }
+}
+
 SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<ov::Model>& model,
                                          const std::string& device, const std::string& graphNote,
                                          std::uint64_t size, bool plainInt8Graph,
@@ -422,6 +750,7 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
     result.device = device;
     result.deviceName = coreProperty(core, device, "FULL_DEVICE_NAME");
     result.size = size;
+    result.shape = importedShape(options);
     result.layers = options.layers;
     result.plainInt8Graph = plainInt8Graph;
     result.optimalRequests = parseRequestCount(coreProperty(core, device, "OPTIMAL_NUMBER_OF_INFER_REQUESTS"));
@@ -448,6 +777,9 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
         if (device == "NPU") {
             // NPU-only properties: other plugins reject unknown config keys at
             // compile time, so CPU/GPU never see them.
+            if (!options.irPath.empty() && options.checkPrecision) {
+                configuration.emplace("PERF_COUNT", ov::Any{true});
+            }
             configuration.emplace(ov::intel_npu::turbo.name(), options.npuTurbo);
             if (options.npuTiles >= 0) {
                 configuration.emplace("NPU_TILES", ov::Any{options.npuTiles});
@@ -459,8 +791,8 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
         auto compiled = [&]() -> ov::CompiledModel {
             try {
                 return core.compile_model(model, device, configuration);
-            } catch (const std::exception&) {
-                if (device != "NPU") {
+            } catch (const std::exception& error) {
+                if (device != "NPU" || !isTurboPropertyError(error.what())) {
                     throw;
                 }
                 ov::AnyMap fallbackConfiguration = configuration;
@@ -504,7 +836,12 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
         result.medianMs = stats.medianMs;
         result.p95Ms = stats.p95Ms;
         result.throughputFps = result.wallMs > 0.0 ? completed * 1000.0 / result.wallMs : 0.0;
-        const double flopsPerInference = computeSyntheticFlops(size, options.layers);
+        if (!options.irPath.empty() && device == "NPU" && options.checkPrecision) {
+            collectPrecisionEvidence(requests.front(), result);
+        }
+        const double flopsPerInference = options.irPath.empty()
+            ? computeSyntheticFlops(size, options.layers)
+            : computeSyntheticFlops(options.m, options.n, options.k, options.layers);
         result.achievedTops = computeAchievedTops(flopsPerInference, result.throughputFps);
         result.peakInt8Tops = devicePeakInt8Tops(core, device);
         const auto outputTensor = requests.front().get_output_tensor();
@@ -513,6 +850,13 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
             double sum = 0.0;
             for (std::size_t i = 0; i < outputTensor.get_size(); ++i) {
                 sum += static_cast<std::int32_t>(outputData[i]);
+            }
+            result.checksum = sum;
+        } else if (outputTensor.get_element_type() == ov::element::u8) {
+            const auto* outputData = outputTensor.data<std::uint8_t>();
+            double sum = 0.0;
+            for (std::size_t i = 0; i < outputTensor.get_size(); ++i) {
+                sum += static_cast<std::uint32_t>(outputData[i]);
             }
             result.checksum = sum;
         } else if (outputTensor.get_element_type() == ov::element::f32) {
@@ -562,6 +906,15 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
     if (devices.empty()) {
         throw std::invalid_argument("Synthetic benchmark requires at least one device");
     }
+    const bool importIr = !options.irPath.empty();
+    if (importIr) {
+        if (sizes.size() != 1 || sizes.front() != options.m) {
+            throw std::invalid_argument("Imported IR measurement requires exactly one size matching --ir-shape M");
+        }
+        if (options.m == 0 || options.n == 0 || options.k == 0) {
+            throw std::invalid_argument("Imported IR requires nonzero M, N and K dimensions");
+        }
+    }
     ov::Core core;
     std::vector<SyntheticPeakResult> results;
     results.reserve(devices.size() * sizes.size());
@@ -571,44 +924,89 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
         result.deviceName = coreProperty(core, device, "FULL_DEVICE_NAME");
         result.optimalRequests = parseRequestCount(coreProperty(core, device, "OPTIMAL_NUMBER_OF_INFER_REQUESTS"));
         result.size = size;
+        result.shape = importedShape(options);
         result.layers = options.layers;
         result.error = message;
         return result;
     };
+    std::shared_ptr<ov::Model> importedModel;
+    std::string importError;
+    if (importIr) {
+        try {
+            importedModel = core.read_model(options.irPath.string());
+            validateImportedModel(importedModel, options);
+        } catch (const std::exception& error) {
+            importError = error.what();
+        }
+    }
     for (const auto& device : devices) {
         for (const auto size : sizes) {
             SyntheticPeakResult result;
-            try {
-                // The model and its constant storage are destroyed before a
-                // fallback graph is built, keeping peak host memory bounded.
-                {
-                    SyntheticModelStorage plainStorage;
-                    const auto plainModel = buildPlainInt8MatmulModel(size, options.layers, plainStorage);
-                    result = runSyntheticOnDevice(core, plainModel, device,
-                                                  options.layers == 1 ? "graph: dense i8 matmul"
-                                                                      : "graph: dense i8 matmul tower",
-                                                  size, true, options);
+            if (importIr) {
+                if (!importError.empty()) {
+                    result = failure(device, size, importError);
+                } else {
+                    result = runSyntheticOnDevice(core, importedModel, device, "graph: imported IR",
+                                                  size, false, options);
                 }
-                if (!result.success) {
-                    // Fallback for plugins that reject plain i8 MatMul operands.
-                    SyntheticPeakResult fallback;
-                    try {
-                        SyntheticModelStorage quantizedStorage;
-                        const auto quantizedModel =
-                            buildQuantizedMatmulModel(size, options.layers, quantizedStorage);
-                        fallback = runSyntheticOnDevice(core, quantizedModel, device,
-                                                        options.layers == 1
-                                                            ? "graph: FQ-annotated fallback (i8 operands rejected)"
-                                                            : "graph: FQ-annotated matmul tower fallback",
-                                                        size, false, options);
-                    } catch (const std::exception& error) {
-                        fallback = failure(device, size, error.what());
+                results.push_back(std::move(result));
+                continue;
+            }
+            try {
+                if (device == "NPU") {
+                    // Plain i8 MatMul operands are rejected by the NPU compiler.
+                    // Start with the FQ-annotated graph instead of emitting a
+                    // known compiler error for every ladder step.
+                    SyntheticModelStorage quantizedStorage;
+                    const auto quantizedModel =
+                        buildQuantizedMatmulModel(size, options.layers, quantizedStorage);
+                    result = runSyntheticOnDevice(core, quantizedModel, device,
+                                                  options.layers == 1
+                                                      ? "graph: FQ-annotated matmul (NPU direct)"
+                                                      : "graph: FQ-annotated matmul tower (NPU direct)",
+                                                  size, false, options);
+                } else {
+                    // The model and its constant storage are destroyed before a
+                    // fallback graph is built, keeping peak host memory bounded.
+                    {
+                        SyntheticModelStorage plainStorage;
+                        const auto plainModel = buildPlainInt8MatmulModel(size, options.layers, plainStorage);
+                        result = runSyntheticOnDevice(core, plainModel, device,
+                                                      options.layers == 1 ? "graph: dense i8 matmul"
+                                                                          : "graph: dense i8 matmul tower",
+                                                      size, true, options);
                     }
-                    if (fallback.success) {
-                        result = std::move(fallback);
-                    } else {
-                        fallback.error = result.error + " | fallback also failed: " + fallback.error;
-                        result = std::move(fallback);
+                    if (!result.success) {
+                        // Fallback for plugins that reject plain i8 MatMul operands.
+                        SyntheticPeakResult fallback;
+                        try {
+                            SyntheticModelStorage quantizedStorage;
+                            const auto quantizedModel =
+                                buildQuantizedMatmulModel(size, options.layers, quantizedStorage);
+                            fallback = runSyntheticOnDevice(core, quantizedModel, device,
+                                                            options.layers == 1
+                                                                ? "graph: FQ-annotated fallback (i8 operands rejected)"
+                                                                : "graph: FQ-annotated matmul tower fallback",
+                                                            size, false, options);
+                        } catch (const std::exception& error) {
+                            fallback = failure(device, size, error.what());
+                        }
+                        if (fallback.success) {
+                            result = std::move(fallback);
+                        } else {
+                            std::string message = result.error;
+                            if (!fallback.error.empty()) {
+                                if (!message.empty()) {
+                                    message += " | ";
+                                }
+                                message += "fallback also failed: " + fallback.error;
+                            }
+                            if (message.empty()) {
+                                message = "Synthetic benchmark failed without error details";
+                            }
+                            fallback.error = message;
+                            result = std::move(fallback);
+                        }
                     }
                 }
             } catch (const std::exception& error) {

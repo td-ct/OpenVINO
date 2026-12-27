@@ -72,6 +72,22 @@ double parsePositiveDouble(const std::string& value) {
     return parsed;
 }
 
+std::array<std::uint64_t, 3> parseIrShape(const std::string& value) {
+    const auto first = value.find_first_of("xX");
+    const auto second = first == std::string::npos ? std::string::npos : value.find_first_of("xX", first + 1);
+    if (first == std::string::npos || second == std::string::npos ||
+        value.find_first_of("xX", second + 1) != std::string::npos) {
+        throw std::invalid_argument("Invalid IR shape (expected MxKxN): " + value);
+    }
+    try {
+        return {parseSize(value.substr(0, first)),
+                parseSize(value.substr(first + 1, second - first - 1)),
+                parseSize(value.substr(second + 1))};
+    } catch (const std::exception&) {
+        throw std::invalid_argument("Invalid IR shape (expected positive MxKxN): " + value);
+    }
+}
+
 std::string fileNameFromUrl(const std::string& url) {
     const auto query = url.find('?');
     const auto end = query == std::string::npos ? url.size() : query;
@@ -98,6 +114,49 @@ std::string formatBytes(std::uint64_t bytes) {
     return out.str();
 }
 
+struct TopsSummaryEntry {
+    std::string unit;
+    std::string mode;
+    double achievedTops = 0.0;
+    std::string detail;
+};
+
+void updateTopsSummary(std::vector<TopsSummaryEntry>& entries, const std::string& unit,
+                       const std::string& mode, double achievedTops, const std::string& detail) {
+    if (achievedTops <= 0.0) {
+        return;
+    }
+    const auto existing = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
+        return entry.unit == unit && entry.mode == mode;
+    });
+    if (existing == entries.end()) {
+        entries.push_back({unit, mode, achievedTops, detail});
+    } else if (achievedTops > existing->achievedTops) {
+        existing->achievedTops = achievedTops;
+        existing->detail = detail;
+    }
+}
+
+void printTopsSummary(const std::vector<TopsSummaryEntry>& entries, const std::string& heading) {
+    std::cout << heading << '\n';
+    if (entries.empty()) {
+        std::cout << "  no successful TOPS results\n";
+        return;
+    }
+    std::cout << std::fixed << std::setprecision(2);
+    for (const auto& entry : entries) {
+        std::cout << "  " << entry.unit;
+        if (!entry.mode.empty()) {
+            std::cout << " | " << entry.mode;
+        }
+        std::cout << " | " << entry.achievedTops << " TOPS";
+        if (!entry.detail.empty()) {
+            std::cout << " | " << entry.detail;
+        }
+        std::cout << '\n';
+    }
+}
+
 struct Settings {
     std::string command = "interactive";
     std::string modelSelection = "all";
@@ -112,8 +171,12 @@ struct Settings {
     std::size_t warmupIterations = 3;
     double flopsGflops = 0.0;
     std::uint64_t syntheticSize = 4096;
+    std::filesystem::path syntheticIrPath;
+    bool syntheticCheckPrecision = true;
+    std::array<std::uint64_t, 3> syntheticIrShape{0, 0, 0};  // M, K, N
     std::string syntheticDevice = "all";
     bool syntheticSweep = true;
+    bool syntheticSweepSelected = false;  // explicit --sweep/--full-sweep or menu choice
     bool syntheticFullSweep = false;
     bool syntheticTurbo = true;
     std::size_t syntheticLayers = 1;
@@ -249,16 +312,23 @@ private:
             else if (argument == "--size") {
                 settings_.syntheticSize = parseSize(requireValue(arguments, i));
                 settings_.syntheticSweep = false;
+                settings_.syntheticSweepSelected = false;
                 settings_.syntheticFullSweep = false;
             }
             else if (argument == "--sweep") {
                 settings_.syntheticSweep = true;
+                settings_.syntheticSweepSelected = true;
                 settings_.syntheticFullSweep = false;
             }
             else if (argument == "--full-sweep") {
                 settings_.syntheticSweep = true;
+                settings_.syntheticSweepSelected = true;
                 settings_.syntheticFullSweep = true;
             }
+            else if (argument == "--synthetic-ir") settings_.syntheticIrPath = pathFromUtf8(requireValue(arguments, i));
+            else if (argument == "--check-precision") settings_.syntheticCheckPrecision = true;
+            else if (argument == "--no-precision-check") settings_.syntheticCheckPrecision = false;
+            else if (argument == "--ir-shape") settings_.syntheticIrShape = parseIrShape(requireValue(arguments, i));
             else if (argument == "--layers") settings_.syntheticLayers = parseSize(requireValue(arguments, i));
             else if (argument == "--requests") {
                 const std::string value = requireValue(arguments, i);
@@ -696,6 +766,20 @@ private:
                 lastResults_.push_back(std::move(result));
             }
         }
+        // HETERO and parallel TOPS are aggregate values; keep them on their
+        // configuration instead of attributing them to an individual device.
+        std::vector<TopsSummaryEntry> topsSummary;
+        for (const auto& result : lastResults_) {
+            if (!result.success || result.achievedTops <= 0.0 || result.combination.devices.empty()) {
+                continue;
+            }
+            const bool single = result.combination.mode == ExecutionMode::Single &&
+                                result.combination.devices.size() == 1;
+            const std::string unit = single ? result.combination.devices.front()
+                                            : result.combination.displayName();
+            const std::string mode = single ? "" : toString(result.combination.mode);
+            updateTopsSummary(topsSummary, unit, mode, result.achievedTops, result.modelId);
+        }
         const auto prefix = settings_.outputPrefix.empty()
             ? settings_.dataRoot / "results" / "last-benchmark"
             : settings_.outputPrefix;
@@ -703,6 +787,7 @@ private:
                          win::openVinoRuntimeVersion(), settings_.imagePath.string());
         writeResultsCsv(std::filesystem::path(prefix.string() + ".csv"), lastResults_);
         std::cout << "Results: " << prefix.string() << ".json and .csv\n";
+        printTopsSummary(topsSummary, "Image benchmark TOPS summary (best achieved per unit/configuration):");
     }
 
     void runSynthetic() {
@@ -721,6 +806,15 @@ private:
             throw std::runtime_error("No OpenVINO devices available");
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
+        const bool irImport = !settings_.syntheticIrPath.empty();
+        if (irImport && settings_.syntheticSweepSelected) {
+            throw std::invalid_argument("IR import requires a single static model; disable Sweep (menu 9 E) and run one IR per command");
+        }
+        if (irImport && (settings_.syntheticIrShape[0] == 0 || settings_.syntheticIrShape[1] == 0 ||
+                         settings_.syntheticIrShape[2] == 0)) {
+            throw std::invalid_argument("--synthetic-ir requires --ir-shape MxKxN (or menu L)");
+        }
+        const bool sweepRun = !irImport && settings_.syntheticSweep;
         // The standard ladder retains the original behavior. The full ladder
         // adds small decode-sized NPU runs and the wider CPU/GPU size range;
         // 1000 remains a non-aligned reference next to 1024.
@@ -728,9 +822,9 @@ private:
         const std::vector<std::uint64_t> fullSweep{
             1, 16, 64, 128, 256, 512, 768, 1000, 1024, 1536, 2048, 3072, 4096};
         const auto& sweepSizes = settings_.syntheticFullSweep ? fullSweep : standardSweep;
-        const std::vector<std::uint64_t> sizes = settings_.syntheticSweep
-            ? sweepSizes
-            : std::vector<std::uint64_t>{settings_.syntheticSize};
+        const std::vector<std::uint64_t> sizes = irImport
+            ? std::vector<std::uint64_t>{settings_.syntheticIrShape[0]}
+            : (settings_.syntheticSweep ? sweepSizes : std::vector<std::uint64_t>{settings_.syntheticSize});
         win::SyntheticPeakOptions options;
         options.iterations = settings_.iterations;
         options.warmupIterations = settings_.warmupIterations;
@@ -739,8 +833,22 @@ private:
         options.npuTurbo = settings_.syntheticTurbo;
         options.performanceHint = settings_.syntheticPerformanceHint;
         options.npuTiles = settings_.syntheticTiles;
+        options.irPath = settings_.syntheticIrPath;
+        options.checkPrecision = settings_.syntheticCheckPrecision;
+        options.m = settings_.syntheticIrShape[0];
+        options.k = settings_.syntheticIrShape[1];
+        options.n = settings_.syntheticIrShape[2];
         std::cout << std::fixed << std::setprecision(2);
-        if (settings_.syntheticSweep) {
+        if (irImport) {
+            std::cout << "Synthetic imported quantized IR: " << settings_.syntheticIrPath.string()
+                      << " | shape MxKxN=" << settings_.syntheticIrShape[0] << "x"
+                      << settings_.syntheticIrShape[1] << "x" << settings_.syntheticIrShape[2]
+                      << " (" << computeSyntheticFlops(settings_.syntheticIrShape[0],
+                                                       settings_.syntheticIrShape[2],
+                                                       settings_.syntheticIrShape[1],
+                                                       settings_.syntheticLayers) / 1e9
+                      << " GFLOP per inference)";
+        } else if (sweepRun) {
             std::cout << "Synthetic dense INT8 MatMul tower sweep | ladder: "
                       << (settings_.syntheticFullSweep ? "full" : "standard") << " | sizes: ";
             for (std::size_t i = 0; i < sizes.size(); ++i) {
@@ -763,6 +871,12 @@ private:
         if (settings_.syntheticTiles >= 0) {
             std::cout << " | NPU tiles: " << settings_.syntheticTiles;
         }
+        if (irImport) {
+            std::cout << " | precision check: " << (settings_.syntheticCheckPrecision ? "on" : "off");
+            if (settings_.syntheticCheckPrecision) {
+                std::cout << " (profiling overhead; use --no-precision-check for a maximum run)";
+            }
+        }
         std::cout << '\n';
         if (devices.size() > 1) {
             std::cout << "Devices run sequentially in this process; use separate --device runs for isolated measurements.\n";
@@ -770,17 +884,32 @@ private:
         const auto results = win::runSyntheticInt8PeakTest(devices, sizes, options);
         std::string currentDevice;
         const win::SyntheticPeakResult* best = nullptr;
+        const auto printShape = [](const win::SyntheticPeakResult& result) {
+            if (result.shape.empty()) std::cout << "size " << result.size;
+            else std::cout << "shape " << result.shape;
+        };
+        const auto printPrecision = [](const win::SyntheticPeakResult& result) {
+            if (!result.precisionEvidence.empty()) {
+                std::cout << " | precision " << result.precisionEvidence;
+            }
+            if (result.int8ExecutionVerified) {
+                std::cout << " | INT8 DPU inputs verified";
+            }
+        };
         const auto flushBest = [&]() {
             if (best != nullptr) {
-                std::cout << "     BEST size " << best->size << " | layers " << best->layers
+                std::cout << "     BEST ";
+                printShape(*best);
+                std::cout << " | layers " << best->layers
                           << " | requests " << best->requests << ": " << best->achievedTops << " TOPS";
-                if (best->peakInt8Tops > 0.0 && best->plainInt8Graph) {
+                if (best->peakInt8Tops > 0.0 && (best->plainInt8Graph || best->int8ExecutionVerified)) {
                     std::cout << " (" << best->achievedTops / best->peakInt8Tops * 100.0
                               << "% of peak INT8 " << best->peakInt8Tops << " TOPS)";
                 } else if (best->peakInt8Tops > 0.0) {
                     std::cout << " | peak INT8 " << best->peakInt8Tops
-                              << " TOPS (reference only; FQ fallback not proven INT8)";
+                              << " TOPS (reference only; INT8 execution not proven)";
                 }
+                printPrecision(*best);
                 std::cout << " | " << best->executionNote << '\n';
                 best = nullptr;
             }
@@ -799,11 +928,14 @@ private:
                 std::cout << '\n';
             }
             if (!result.success) {
-                std::cout << "     FAIL size " << result.size << " | layers " << result.layers
-                          << ": " << result.error << '\n';
+                std::cout << "     FAIL ";
+                printShape(result);
+                std::cout << " | layers " << result.layers << ": " << result.error << '\n';
                 continue;
             }
-            std::cout << "     size " << result.size << " | layers " << result.layers
+            std::cout << "     ";
+            printShape(result);
+            std::cout << " | layers " << result.layers
                       << " | requests " << result.requests;
             if (result.optimalRequests > 0) {
                 std::cout << " (optimal " << result.optimalRequests << ")";
@@ -811,13 +943,14 @@ private:
             std::cout << " | compile " << result.compileMs << " ms | mean " << result.meanMs
                       << " ms | round-median " << result.medianMs << " ms | round-p95 " << result.p95Ms << " ms | "
                       << result.throughputFps << " FPS | " << result.achievedTops << " TOPS";
-            if (result.peakInt8Tops > 0.0 && result.plainInt8Graph) {
+            if (result.peakInt8Tops > 0.0 && (result.plainInt8Graph || result.int8ExecutionVerified)) {
                 std::cout << " | peak INT8 " << result.peakInt8Tops << " TOPS ("
                           << result.achievedTops / result.peakInt8Tops * 100.0 << "%)";
             } else if (result.peakInt8Tops > 0.0) {
                 std::cout << " | peak INT8 " << result.peakInt8Tops
-                          << " TOPS (reference only; FQ fallback not proven INT8)";
+                          << " TOPS (reference only; INT8 execution not proven)";
             }
+            printPrecision(result);
             if (result.checksum != 0.0) {
                 std::cout << " | checksum " << result.checksum;
             }
@@ -825,13 +958,24 @@ private:
                 std::cout << " | " << result.executionNote;
             }
             std::cout << '\n';
-            if (settings_.syntheticSweep && (best == nullptr || result.achievedTops > best->achievedTops)) {
+            if (sweepRun && (best == nullptr || result.achievedTops > best->achievedTops)) {
                 best = &result;
             }
         }
-        if (settings_.syntheticSweep) {
+        if (sweepRun) {
             flushBest();
         }
+        std::vector<TopsSummaryEntry> topsSummary;
+        for (const auto& result : results) {
+            if (!result.success || result.achievedTops <= 0.0 || result.device.empty()) {
+                continue;
+            }
+            const std::string detail = result.shape.empty()
+                ? "size " + std::to_string(result.size)
+                : "shape " + result.shape;
+            updateTopsSummary(topsSummary, result.device, "", result.achievedTops, detail);
+        }
+        printTopsSummary(topsSummary, "Synthetic benchmark TOPS summary (best achieved per device):");
     }
 
     int interactive() {
@@ -846,7 +990,7 @@ private:
                          "[7] Install dependency or open driver page\n"
                          "[8] Toggle NPU background mode and delay\n"
                          "[9] Synthetic sweep/size/turbo options\n"
-                         "[L] Synthetic tower/request options (layers/requests/hint/tiles)\n"
+                         "[L] Synthetic tower/request/IR options (layers/requests/hint/tiles/IR)\n"
                          "[P] Show/switch power scheme\n"
                          "[T] Toggle power boost for runs (currently "
                          << (settings_.boostPower ? "on" : "off") << ")\n"
@@ -910,6 +1054,7 @@ private:
                     std::getline(std::cin, choice);
                     if (choice == "e" || choice == "E") {
                         settings_.syntheticSweep = false;
+                        settings_.syntheticSweepSelected = false;
                         settings_.syntheticFullSweep = false;
                         std::cout << "Matrix size M=N=K [" << settings_.syntheticSize << "]: " << std::flush;
                         std::string value;
@@ -919,9 +1064,11 @@ private:
                         }
                     } else if (choice == "f" || choice == "F") {
                         settings_.syntheticSweep = true;
+                        settings_.syntheticSweepSelected = true;
                         settings_.syntheticFullSweep = true;
                     } else {
                         settings_.syntheticSweep = true;
+                        settings_.syntheticSweepSelected = true;
                         settings_.syntheticFullSweep = false;
                     }
                     std::cout << "NPU turbo [" << (settings_.syntheticTurbo ? "on" : "off")
@@ -971,6 +1118,26 @@ private:
                             settings_.syntheticTiles = parsed;
                         }
                     }
+                    std::cout << "NNCF IR XML (path or none) [";
+                    if (settings_.syntheticIrPath.empty()) std::cout << "none";
+                    else std::cout << settings_.syntheticIrPath.string();
+                    std::cout << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (value == "none") settings_.syntheticIrPath.clear();
+                    else if (!value.empty()) settings_.syntheticIrPath = pathFromUtf8(value);
+                    std::cout << "IR shape MxKxN [";
+                    if (settings_.syntheticIrShape[0] == 0) std::cout << "not set";
+                    else std::cout << settings_.syntheticIrShape[0] << "x"
+                                   << settings_.syntheticIrShape[1] << "x" << settings_.syntheticIrShape[2];
+                    std::cout << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (!value.empty()) settings_.syntheticIrShape = parseIrShape(value);
+                    std::cout << "Precision profiling for IR (on/off) ["
+                              << (settings_.syntheticCheckPrecision ? "on" : "off") << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (value == "on") settings_.syntheticCheckPrecision = true;
+                    else if (value == "off") settings_.syntheticCheckPrecision = false;
+                    else if (!value.empty()) throw std::invalid_argument("Invalid precision check value (expected on|off): " + value);
                     std::cout << "Synthetic options updated\n";
                 } else if (command == "p" || command == "P") {
                     std::cout << "Active power scheme: " << win::activePowerScheme() << '\n';
@@ -1018,7 +1185,8 @@ private:
                      "              [--sweep|--full-sweep] [--size 4096] [--device all|CPU|GPU|NPU]\n"
                      "              [--iterations 20] [--warmup 3] [--turbo on|off] [--boost-power]\n"
                      "              [--layers 1] [--requests 1|auto] [--hint throughput|latency]\n"
-                     "              [--tiles N]\n"
+                     "              [--tiles N] [--synthetic-ir model.xml --ir-shape MxKxN]\n"
+                     "              [--check-precision|--no-precision-check]\n"
                      "  --power-scheme <high-performance|balanced|power-saver>\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
@@ -1027,14 +1195,23 @@ private:
                      "--flops overrides the per-model GFLOPs from config/models.json and adds\n"
                      "achieved TOPS (GFLOPs x FPS / 1000) to each benchmark result.\n"
                      "--synthetic-benchmark runs a dense INT8 MatMul tower per device and reports\n"
-                     "achieved TOPS next to the device peak (DEVICE_GOPS). FQ fallback\n"
-                     "peaks are reference only, not proof of native INT8 execution.\n"
+                     "achieved TOPS next to the device peak (DEVICE_GOPS). FQ graph\n"
+                     "peaks are reference only unless task profiling proves INT8 DPU inputs.\n"
                      "FLOPs per inference = 2*M*N*K*layers; native towers use M=N=K.\n"
                      "The default sweep is 512, 1000, 1024, 2048, 4096\n"
                      "(1000 = non-aligned reference);\n"
                      "--full-sweep adds 1, 16, 64, 128, 256, 768, 1536 and 3072.\n"
                      "--size N runs one size, --sweep selects the standard ladder.\n"
                      "--layers N chains N static MatMuls (1..64, default 1).\n"
+                     "--synthetic-ir imports one static quantized OpenVINO IR (XML and\n"
+                     "matching BIN). --ir-shape MxKxN and --layers must match the model:\n"
+                     "input [M,K], output [M,N]. One IR per run; explicit --sweep or\n"
+                     "--full-sweep with IR is rejected. Use one run per static IR for a ladder.\n"
+                     "--check-precision (default for imported NPU IR) enables profiling and\n"
+                     "reports DPU input tensor types from a temporary task profile;\n"
+                     "--no-precision-check avoids profiling overhead for a maximum run.\n"
+                     "INT8 peak percentages require plain-i8 or INT8 DPU inputs for every\n"
+                     "profiled MatMul task; FQ annotation alone is not proof of INT8 execution.\n"
                      "--requests N|auto runs N asynchronous requests; auto queries\n"
                      "OPTIMAL_NUMBER_OF_INFER_REQUESTS (default 1). --hint selects\n"
                      "throughput or latency; --tiles N sets NPU_TILES only on NPU.\n"
@@ -1042,7 +1219,8 @@ private:
                      "are per-round times normalized by request count. Use at least 20\n"
                      "iterations and warmup to distinguish a plateau from a burst.\n"
                      "--turbo on|off sets the NPU turbo property for synthetic compiles\n"
-                     "(default on; only applied to NPU, with automatic retry without it).\n"
+                     "(default on; only applied to NPU, with retry without it only when\n"
+                     "the compiler reports a turbo-property error).\n"
                      "--power-scheme switches the Windows power scheme system-wide\n"
                      "(asks for confirmation); CPU/GPU clocks are not toggleable via\n"
                      "OpenVINO, the power scheme is their lever.\n"

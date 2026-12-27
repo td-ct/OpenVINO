@@ -85,4 +85,8 @@ double computeAchievedTops(double flopsPerInference, double throughputFps);
 // FLOPs for a square M=N=K MatMul tower with the given number of layers.
 double computeSyntheticFlops(std::uint64_t size, std::size_t layers);
 
+// FLOPs for an MxK times KxN MatMul tower with the given number of layers.
+double computeSyntheticFlops(std::uint64_t m, std::uint64_t n, std::uint64_t k,
+                             std::size_t layers);
+
 }

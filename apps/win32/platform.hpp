@@ -68,21 +68,29 @@ void endPowerBoost(const PowerBoostState& state);
 struct SyntheticPeakOptions {
     std::size_t iterations = 20;
     std::size_t warmupIterations = 3;
-    std::size_t layers = 1;       // number of chained M=N=K MatMul operations
+    std::size_t layers = 1;       // number of chained MatMul operations
     std::size_t requests = 1;     // 0 = use OPTIMAL_NUMBER_OF_INFER_REQUESTS
     bool npuTurbo = true;
     std::string performanceHint = "throughput";  // throughput | latency
     std::int64_t npuTiles = -1;   // -1 = plugin default; otherwise NPU_TILES
+    std::filesystem::path irPath;  // optional static quantized OpenVINO IR; empty = generated graph
+    bool checkPrecision = true;   // imported NPU IR: collect profiling evidence (may add overhead)
+    std::uint64_t m = 0;          // imported IR dimensions; MxK input, KxN weights
+    std::uint64_t n = 0;
+    std::uint64_t k = 0;
 };
 
 struct SyntheticPeakResult {
     std::string device;
     std::string deviceName;
-    std::uint64_t size = 0;      // matrix dimension M=N=K of this run
+    std::uint64_t size = 0;      // matrix dimension M=N=K of this run; M for imported IR
+    std::string shape;           // imported IR shape MxKxN; empty for generated square graphs
     std::size_t layers = 1;
     std::size_t requests = 1;     // requests actually used for the measurement
     std::size_t optimalRequests = 0;  // 0 when the plugin does not report a value
     bool plainInt8Graph = false;       // plain i8 operands, not proof of plugin execution precision
+    bool int8ExecutionVerified = false;  // task-profile INT8 evidence for every profiled MatMul DPU task
+    std::string precisionEvidence;     // profiling summary; empty when unavailable
     bool success = false;
     std::string error;
     std::string executionNote;  // which graph variant was executed
@@ -97,9 +105,10 @@ struct SyntheticPeakResult {
     double checksum = 0.0;       // sum of output values, 0 when not computed
 };
 
-// Runs a dense INT8 MatMul tower (M=N=K=size) for every device/size pair and
-// reports the achieved TOPS next to the INT8 peak the device reports via
-// DEVICE_GOPS. Results are ordered device-major, then size.
+// Runs a generated dense MatMul tower (M=N=K=size) for every device/size pair,
+// or one validated static imported IR per device when options.irPath is set.
+// Reports achieved TOPS next to the INT8 peak the device reports via DEVICE_GOPS.
+// Results are ordered device-major, then size.
 std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std::string>& devices,
                                                           const std::vector<std::uint64_t>& sizes,
                                                           const SyntheticPeakOptions& options);

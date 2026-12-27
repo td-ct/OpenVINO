@@ -59,7 +59,7 @@ Daraus folgt keine garantierte minimale Leistungsaufnahme. Für Energievergleich
 
 ## Synthetischer INT8-Peak-Test
 
-`--synthetic-benchmark` (Alias `--synthetic`, Menü `S`; Optionen über Menü `9` und `L`) misst dichte Matrixmultiplikation ohne Modelldatei. Die App baut den Graphen zur Laufzeit über die OpenVINO-Opset-API, füllt jede Request-Eingabe vor der Messung und schließt Compile- und Warmup-Zeit aus der gemessenen Wandzeit aus.
+`--synthetic-benchmark` (Alias `--synthetic`, Menü `S`; Optionen über Menü `9` und `L`) misst dichte Matrixmultiplikation entweder mit einem zur Laufzeit generierten Graphen oder mit genau einem importierten statischen IR. Die App baut den generierten Graphen über die OpenVINO-Opset-API, füllt jede Request-Eingabe vor der Messung und schließt Compile- und Warmup-Zeit aus der gemessenen Wandzeit aus.
 
 ### Native Messoptionen
 
@@ -72,34 +72,48 @@ Daraus folgt keine garantierte minimale Leistungsaufnahme. Für Energievergleich
 | `--full-sweep` | Erweitert die Standardleiter `512, 1000, 1024, 2048, 4096` zu `1, 16, 64, 128, 256, 512, 768, 1000, 1024, 1536, 2048, 3072, 4096`. `1000` bleibt die nicht-aligned Referenz neben `1024`. |
 | `--size N` | Misst eine einzelne Größe statt einer Leiter; zulässig sind jetzt `1..8192`. |
 
+### Importiertes NNCF-IR
+
+Mit `--synthetic-ir <modell.xml>` wird ein vorhandenes quantisiertes OpenVINO-IR statt des generierten Graphen gemessen; die zugehörige BIN-Datei muss danebenliegen. Die Laufzeit benötigt dafür kein Python. Das IR muss genau einen statischen Input `[M,K]` und einen statischen Output `[M,N]` haben; Input-Typ ist FP32, INT8 oder UINT8. `--ir-shape MxKxN` und `--layers L` werden gegen das Modell validiert, die FLOP-Formel bleibt `2·M·N·K·L`.
+
+Ein IR-Lauf ist immer eine Einzelmodellmessung. Ein explizites `--sweep` oder `--full-sweep` wird abgelehnt; für eine Größenleiter ist pro statischem IR ein eigener Aufruf erforderlich. Das folgende Beispiel ist der Maximallauf ohne Profiling; für den Precision-Nachweis `--no-precision-check` weglassen oder `--check-precision` setzen:
+
+```bat
+OpenVINOWorkbench.exe --synthetic-benchmark --device NPU --synthetic-ir "C:\models\tower_m256.xml" --ir-shape 256x2048x2048 --layers 16 --iterations 50 --no-precision-check
+```
+
+Für importierte NPU-IRs ist `--check-precision` standardmäßig aktiv. Die App setzt dann `PERF_COUNT` und fragt nach der gemessenen Wandzeit die Profiling-Informationen ab. Dafür erzeugt sie kurzzeitig ein NPU-Task-Profil als JSON (`NPU_PRINT_PROFILING=JSON`, `NPU_PROFILING_VERBOSITY=HIGH`), wertet die DPU-Einträge mit `Input tensors` aus und stellt die vorherigen Umgebungsvariablen anschließend wieder her; die temporäre Datei wird gelöscht. `--no-precision-check` deaktiviert Profiling und seinen möglichen Overhead für einen separaten Maximallauf.
+
+Als INT8-Nachweis zählt nur, dass alle profilierten MatMul-DPU-Tasks ausschließlich `i8`/`ui8`-Eingänge haben. `f16`/`f32`, gemischte Eingänge, fehlende Task-Einträge oder alleinige FQ-Annotationen werden nicht als vollwertiger INT8-Nachweis dargestellt. Die DPU-Ausgabe darf durch die anschließende Dequantisierung FP16/FP32 sein. `exec_type=DPU` aus der normalen Layer-Profiling-API benennt nur die Engine und reicht allein nicht als Precision-Nachweis. Bei kleinen oder vom Profiling-Pass nicht unterstützten Graphen kann VPUX zusätzliche Diagnose-Meldungen ausgeben; für einen sauberen Maximallauf ist `--no-precision-check` vorgesehen.
+
 Die Ausgabe enthält Layer- und Request-Zahl, den gemeldeten Optimalwert, Compile-Zeit, FPS und TOPS. `mean` ist die Wandzeit geteilt durch alle abgeschlossenen Inferenzen. `round-median` und `round-p95` sind die Zeiten der asynchronen Runden, normalisiert durch die Request-Zahl; sie sind bei mehreren Requests **keine einzelnen Request-Latenzen**. Dadurch lassen sich Plateau und Streuung besser beurteilen als anhand eines einzelnen Burst-Werts.
 
 Für `N` Requests werden pro Runde `N` Inferenzen abgeschlossen; FPS und TOPS werden über alle Requests aggregiert. Die Geräte laufen bei `--device all` nacheinander im selben Prozess. Für das Reproduktionsprotokoll sind separate Aufrufe mit `--device CPU`, `--device GPU` und `--device NPU` zu verwenden. Netzteil, `--boost-power` (opt-in) und ausreichend Warmup/Iterationen (zum Beispiel `--warmup 10 --iterations 50`) sind für Maximalmessungen vorgesehen.
 
-**Speicher:** Ein Quadrat-Turm benötigt `L·size²` Gewichte pro Graph. Plain-i8 benötigt ein Byte pro Gewicht, der FQ-Fallback vier Bytes pro Gewicht zusätzlich zu den Plugin-Kopien. Große Full-Sweep-Stufen mit `L=16` können daher mehrere GB benötigen; zuerst mit `--size 256` oder `--size 1024` und kleinerem `L` testen.
+**Speicher:** Ein Quadrat-Turm benötigt `L·size²` Gewichte pro Graph. Plain-i8 benötigt ein Byte pro Gewicht, der FQ-Graph vier Bytes pro Gewicht zusätzlich zu den Plugin-Kopien. Große Full-Sweep-Stufen mit `L=16` können daher mehrere GB benötigen; zuerst mit `--size 256` oder `--size 1024` und kleinerem `L` testen.
 
 ### Graph-Auswahl und Precisionsgrenzen
 
-- Zuerst wird ein Turm mit reinen i8-Operanden versucht. Lehnt das Plugin diesen ab (bei der NPU/VPUX ist das der erwartete Fall), folgt automatisch ein FakeQuantize-annotierter FP32-Turm. Die verwendete Variante steht in jeder Zeile unter `graph: ...`.
-- Der INT8-Peak aus `DEVICE_GOPS` und die prozentuale Auslastung werden nur beim Plain-i8-Graphen ausgegeben. Beim FQ-Fallback steht der Peak nur als **Referenz**; die App behaupten dann keine native INT8-Ausführung.
+- CPU und GPU versuchen zuerst einen Turm mit reinen i8-Operanden; bei Ablehnung folgt automatisch ein FakeQuantize-annotierter FP32-Turm. Die NPU/VPUX kompiliert den bekannten ungültigen Plain-i8-Graphen nicht mehr zuerst, sondern startet direkt mit dem FQ-annotierten Graphen. Dadurch verschwinden die wiederholten `xsi8`-Compilerfehler aus der Größenleiter. Die verwendete Variante steht in jeder Zeile unter `graph: ...`.
+- Der INT8-Peak aus `DEVICE_GOPS` und die prozentuale Auslastung werden beim Plain-i8-Graphen oder bei einem importierten IR mit durchgehend INT8-/UINT8-DPU-Eingängen im Task-Profil ausgegeben. Beim FQ-Graphen und bei nicht verifizierter Precision steht der Peak nur als **Referenz**; die App behauptet dann keine native INT8-Ausführung.
 - Die Checksumme ist eine Plausibilitätskontrolle, kein Precisionsnachweis. Bei langen Türmen kann sie durch Wertebereich/Overflow ebenfalls wenig aussagekräftig sein.
 - **Messunsicherheit:** Taktzustand, Thermik, Systemauslastung und Turbo-Überschwingen verändern Einzelwerte. Ein Plateau sollte über mindestens etwa 20 gemessene Runden stabil sein; der beste Wert darf nicht allein aus dem ersten Burst stammen.
 
 Bisher auf Core Ultra 7 355 mit OpenVINO 2026.3.1 verifiziert:
 
 - CPU und GPU liefern bei den ursprünglichen einzelnen Plain-i8-MatMuls bit-identische Checksummen und rechnen nachweislich integer. Die neuen Turm- und Async-Pfade wurden auf CPU, GPU und NPU mit echten Läufen smoke-getestet; das ist noch keine Plateau-/Peak-Zertifizierung.
-- Die NPU akzeptiert nur den FQ-Graphen. Frühere Vergleichsmessungen mit `INFERENCE_PRECISION_HINT` f16 gegen i8 ergaben identische Checksummen und Laufzeiten: Die NPU führt diesen Graphen in FP16 aus. Der NPU-FQ-Wert bildet daher weiterhin nicht den INT8-Peak ab.
-- Ohne Effekt auf die NPU-Ausführung blieben: FQ in Quantized- und Real-Domain, 255/256 Levels, per-Tensor- und per-Channel-Gewichtsquantisierung, 4D-Aktivierung (1x1-Conv-Mapping) und der i8-Inference-Precision-Hint. Ein echter INT8-Pfad auf der NPU erfordert weiterhin ein NNCF-quantisiertes Referenzmodell und ist offen.
+- Die NPU akzeptiert den Plain-i8-Graphen nicht; der generierte FQ-Graph allein beweist keine Precision. Frühere Vergleichsmessungen mit `INFERENCE_PRECISION_HINT` f16 gegen i8 ergaben identische Checksummen und Laufzeiten. Das neue Task-Profil unterscheidet jetzt die tatsächlichen DPU-Eingänge: Beim geprüften FQ-IR waren die MatMul-Eingänge `ui8`, die Ausgaben nach Dequantisierung `f16`/`f32`. Das ist ein INT8-Rechenpfad, aber noch kein Plateau- oder 49-TOPS-Nachweis.
+- Ohne Effekt auf die NPU-Ausführung blieben: FQ in Quantized- und Real-Domain, 255/256 Levels, per-Tensor- und per-Channel-Gewichtsquantisierung, 4D-Aktivierung (1x1-Conv-Mapping) und der i8-Inference-Precision-Hint. Der Importpfad für ein NNCF-quantisiertes Referenzmodell und der Task-Profil-Nachweis sind implementiert; eine konkrete NNCF-Referenzmessung mit stabilem Plateau steht noch aus.
 
 ### Externe Referenzmessungen
 
-Das native Feature ersetzt nicht alle Werkzeuge aus dem externen Reproduktionsprotokoll: `benchdnn` für AMX/P-Core-Pinning und BF16, dynamisches Batching sowie rechteckige M/N/K- und separate K-Leitern bleiben externe `benchmark_app`-Messungen. Ein NNCF-quantisierter ONNX-/IR-Turm für echte NPU-INT8-Messung wird nicht mitgeliefert; die App bleibt bewusst ohne Python-Abhängigkeit. Diese Messergebnisse dürfen nicht mit den nativen FQ-Fallback-Werten vermischt werden.
+Das native Feature ersetzt nicht alle Werkzeuge aus dem externen Reproduktionsprotokoll: `benchdnn` für AMX/P-Core-Pinning und BF16, dynamisches Batching sowie separate K-Leitern bleiben externe `benchmark_app`-Messungen. Ein NNCF-quantisierter ONNX-/IR-Turm für echte NPU-INT8-Messung wird nicht mitgeliefert; er kann extern erzeugt und über `--synthetic-ir` importiert werden. Die App bleibt zur Laufzeit bewusst ohne Python-Abhängigkeit. Diese Messergebnisse dürfen nicht mit den nativen FQ-Werten vermischt werden.
 
 ## Leistungszustand (NPU-Turbo und Energieschema)
 
 Maximale TOPS setzen voraus, dass die Hardware auch im passenden Leistungszustand läuft. Die Hebel sind je Gerätegruppe unterschiedlich:
 
-- **NPU — über OpenVINO steuerbar:** Property `ov::intel_npu::turbo` (`NPU_TURBO`). Der synthetische Test setzt sie standardmäßig auf **on** (`--turbo off` deaktiviert). Die Property wird ausschließlich bei NPU-Kompilaten gesetzt — CPU/GPU-Plugins würden unbekannte Schlüssel ablehnen — und bei Ablehnung durch den Treiber automatisch ohne den Schlüssel wiederholt, sodass die Größenleiter auf allen drei Geräten in beiden Turbo-Zuständen durchläuft. Gemessen auf Core Ultra 7 355 bei 4096: Turbo an 6,80 TOPS, aus 5,67 TOPS (Einzelmessungen, Schwankung beachten). Der NPU-Hintergrundmodus (Menü `8`) setzt Turbo weiterhin gezielt auf **off**.
+- **NPU — über OpenVINO steuerbar:** Property `ov::intel_npu::turbo` (`NPU_TURBO`). Der synthetische Test setzt sie standardmäßig auf **on** (`--turbo off` deaktiviert). Die Property wird ausschließlich bei NPU-Kompilaten gesetzt — CPU/GPU-Plugins würden unbekannte Schlüssel ablehnen — und nur bei einer Fehlermeldung, die `NPU_TURBO`/`turbo` nennt, automatisch ohne den Schlüssel wiederholt. Andere Kompilierfehler werden nicht mehr als Turbo-Problem maskiert. Gemessen auf Core Ultra 7 355 bei 4096: Turbo an 6,80 TOPS, aus 5,67 TOPS (Einzelmessungen, Schwankung beachten). Der NPU-Hintergrundmodus (Menü `8`) setzt Turbo weiterhin gezielt auf **off**.
 - **Windows-Energieschema — systemweit, nicht über OpenVINO:** Der Systemcheck zeigt das aktive Schema mit Warnung, wenn es nicht „High performance" ist. Gewechselt wird mit Bestätigung über `--power-scheme high-performance|balanced|power-saver` oder Menü `P` (Windows-API `PowerSetActiveScheme`). CPU-Takt/Boost und GPU-Takte folgen diesem Schema; eine direkte Taktsteuerung von CPU oder GPU existiert weder in OpenVINO noch als saubere Windows-API.
 - **GPU-Pro-App-Präferenz:** „Hohe Leistung" für die Exe ist zusätzlich in Windows unter Einstellungen → System → Anzeige → Grafik manuell einstellbar (Registry-basiert, kein unterstützter Toggle).
 - **Temporärer Power-Boost (opt-in):** `--boost-power` bzw. Menü `T` speichert das aktive Schema GUID-exakt, schaltet für die Dauer des Laufs auf „High performance" und stellt danach automatisch wieder her — per RAII-Guard auch bei Exceptions und über einen Console-Ctrl-Handler bei Strg+C/Fenster-Schließen. Während des Laufs gilt das Schema systemweit (alle Programme, mehr Strom/Wärme). Der Boost ist standardmäßig **aus**.

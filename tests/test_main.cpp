@@ -270,7 +270,10 @@ void testAchievedTops() {
     checkNear(ovwb::computeAchievedTops(0.0, 100.0), 0.0);
     checkNear(ovwb::computeAchievedTops(7.8e9, 0.0), 0.0);
     checkNear(ovwb::computeSyntheticFlops(256, 16), 2.0 * 256.0 * 256.0 * 256.0 * 16.0);
+    checkNear(ovwb::computeSyntheticFlops(256, 2048, 2048, 16),
+              2.0 * 256.0 * 2048.0 * 2048.0 * 16.0);
     checkThrows([] { (void)ovwb::computeSyntheticFlops(0, 1); });
+    checkThrows([] { (void)ovwb::computeSyntheticFlops(256, 0, 2048, 1); });
     checkThrows([] { (void)ovwb::computeSyntheticFlops(256, 0); });
     FakeEngine engine;
     ovwb::BenchmarkRunner runner(engine, {"zero", "one", "three"});
