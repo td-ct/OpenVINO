@@ -56,3 +56,17 @@ Daraus folgt keine garantierte minimale Leistungsaufnahme. Für Energievergleich
 - Nicht unterstützte Kompilierung wird als Fehler ausgegeben, nicht als 0 FPS
 - Derzeit nur Klassifikation mit einem FP32-Ein-/Ausgangstensor; Objekterkennung und Segmentierung sind nicht Teil dieses MVP
 - Die Matrix akzeptiert derzeit die exakten OpenVINO-Namen `CPU`, `GPU` und `NPU`; Gerätenamen wie `GPU.0` müssen vor einer Multi-GPU-Verwendung ausdrücklich auf die gewünschte physische Gerät-ID abgebildet werden
+
+## Synthetischer INT8-Peak-Test
+
+`--synthetic` (Menü `9`) misst dichte Matrixmultiplikation ohne Modelldatei: M=N=K=`--size` (Standard 4096, zulässig 64–8192), eine Inferenz entspricht 2·M·N·K FLOP. Die App baut den Graphen zur Laufzeit über die OpenVINO-Opset-API, füllt die Eingabe einmal vor der Messung und misst nur die Inferenzen im Throughput-Modus.
+
+- Erreichte TOPS = 2·M·N·K · FPS / 10¹², daneben der INT8-Peak aus `DEVICE_GOPS` und die Auslastung in Prozent.
+- Graph-Auswahl pro Gerät: zuerst dichte Matmul mit reinen i8-Operanden; lehnt das Plugin diese ab (NPU/VPUX-Compiler), fällt die App automatisch auf einen FakeQuantize-annotierten FP32-Graphen zurück. Die verwendete Variante steht in jeder Ergebniszeile (`graph: ...`).
+- Die Checksumme (Summe der Ausgabewerte) ist eine Plausibilitätskontrolle, dass tatsächlich gerechnet wurde.
+
+Verifiziert auf Core Ultra 7 355 mit OpenVINO 2026.3.1:
+
+- CPU und GPU liefern bei reinen i8-Operanden bit-identische Checksummen, rechnen also nachweislich integer (echtes INT8).
+- Die NPU akzeptiert nur den FQ-Graphen. Vergleichsmessungen mit `INFERENCE_PRECISION_HINT` f16 gegen i8 ergaben identische Checksummen und Laufzeiten: Die NPU führt diesen Graphen in FP16 aus, der i8-Hint wird nicht honoriert. Der NPU-Wert bildet daher den FP16-Pfad ab, nicht den INT8-Peak.
+- Ohne Effekt auf die NPU-Ausführung blieben: FQ in Quantized- und Real-Domain, 255/256 Levels, per-Tensor- und per-Channel-Gewichtsquantisierung, 4D-Aktivierung (1x1-Conv-Mapping) und der i8-Inference-Precision-Hint. Ein echter INT8-Pfad auf der NPU erfordert vermutlich ein NNCF-quantisiertes Referenzmodell und ist offen.

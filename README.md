@@ -15,12 +15,12 @@ Native C++20-Anwendung für OpenVINO-Bildbenchmarks auf CPU, GPU und NPU. Die Ap
 - Einzelgeräte, alle geordneten HETERO-Permutationen und ein eigener paralleler Scheduler
 - NPU-Hintergrundmodus mit niedriger Prozesspriorität, Efficiency-/Latency-Einstellung, deaktiviertem Turbo und optionaler Pause
 - Ergebnisanzeige sowie JSON- und CSV-Export
+- Peak-TOPS pro Gerät im Systemcheck (aus `DEVICE_GOPS`) und erreichte TOPS im Benchmark über `--flops` bzw. `gflops` in `config/models.json`
+- Synthetischer INT8-Peak-Test (`--synthetic`, Menü `9`): dichte Matmul gegen den Geräte-Peak, mit automatischer Graph-Anpassung pro Plugin
 
 ## Wichtiger Status
 
-Der plattformunabhängige Kern ist mit 13 Tests abgedeckt. Alle drei Modelle wurden zusätzlich mit der echten OpenVINO-2026.3.1-CPU-Runtime erfolgreich kompiliert und ausgeführt.
-
-Die Windows-Executable wurde in der Linux-Entwicklungsumgebung **nicht mit MSVC gelinkt oder gestartet**. WIC, WinHTTP, Authenticode, WinGet, die Windows-Bedienung sowie NPU/GPU und NPU-HETERO müssen deshalb noch auf dem Zielnotebook validiert werden. Die aktuelle Oberfläche ist eine native Win32-Konsole, keine grafische Direct2D-Oberfläche. Eine echte Leistungsmessung in Watt ist nicht enthalten.
+Der plattformunabhängige Kern ist mit 22 Tests abgedeckt. Alle drei Modelle wurden zusätzlich mit der echten OpenVINO-2026.3.1-Runtime auf CPU, GPU und NPU kompiliert und ausgeführt; die Windows-Executable wird mit MSVC gebaut und auf dem Zielnotebook validiert. Die aktuelle Oberfläche ist eine native Win32-Konsole, keine grafische Direct2D-Oberfläche. Eine echte Leistungsmessung in Watt ist nicht enthalten.
 
 ## Schnellstart nach dem Windows-Build
 

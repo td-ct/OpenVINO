@@ -49,6 +49,26 @@ struct HardwareInfo {
 HardwareInfo queryHardwareInfo();
 std::vector<std::string> openVinoDeviceDetails(const std::string& device);
 
+struct SyntheticPeakResult {
+    std::string device;
+    bool success = false;
+    std::string error;
+    std::string executionNote;  // which graph variant was executed
+    double compileMs = 0.0;
+    double meanMs = 0.0;
+    double throughputFps = 0.0;
+    double achievedTops = 0.0;
+    double peakInt8Tops = 0.0;   // 0 when the device does not report DEVICE_GOPS
+    double checksum = 0.0;       // sum of output values, 0 when not computed
+};
+
+// Runs a dense INT8 matmul (M=N=K=size) on each device and reports the
+// achieved TOPS next to the INT8 peak the device reports via DEVICE_GOPS.
+std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std::string>& devices,
+                                                          std::uint64_t size,
+                                                          std::size_t iterations,
+                                                          std::size_t warmupIterations);
+
 class WinHttpDownloader final : public IDownloader {
 public:
     void download(const DownloadRequest& request) override;

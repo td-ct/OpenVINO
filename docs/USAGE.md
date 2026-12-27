@@ -14,6 +14,7 @@ Ohne Argumente startet die native Konsole ein Menü:
 | `6` | Iterationen und Warmup setzen |
 | `7` | Dependency installieren oder offizielle Treiberseite öffnen |
 | `8` | NPU-Hintergrundmodus und Pause zwischen Inferenzen einstellen |
+| `9` | Synthetischer INT8-Peak-Test (dichte Matmul, Matrixgröße abfragen) |
 | `B` | Benchmark mit den aktuellen Einstellungen starten |
 | `U` | Windows Update öffnen |
 | `Q` | Beenden |
@@ -28,6 +29,7 @@ Eigene Bilder bleiben lokal. Die App lädt sie nicht auf einen Server hoch.
 --download-models [--model all|simple|medium|heavy|id]
 --install <dependency-id>
 --benchmark [Optionen]
+--synthetic [--size 4096] [--device all|CPU|GPU|NPU] [--iterations 20] [--warmup 3]
 --open-update
 --help
 ```
@@ -45,7 +47,12 @@ Allgemeine Optionen:
 --background
 --background-delay-ms <millisekunden>
 --output <dateipraefix>
+--flops <gflops>
+--size <matrixgroesse>
+--device <all|CPU|GPU|NPU>
 ```
+
+`--flops` überschreibt die GFLOPs-Angabe aus `config/models.json` und ergänzt erreichte TOPS (GFLOPs × FPS / 1000) in jeder Benchmark-Zeile sowie als Spalte `achievedTops` in CSV/JSON. `--synthetic` startet den synthetischen Peak-Test (siehe [Benchmark-Methodik](BENCHMARKING.md)); `--size` und `--device` gehören dazu.
 
 ## Dependency-IDs
 

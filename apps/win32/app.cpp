@@ -111,6 +111,8 @@ struct Settings {
     std::size_t iterations = 20;
     std::size_t warmupIterations = 3;
     double flopsGflops = 0.0;
+    std::uint64_t syntheticSize = 4096;
+    std::string syntheticDevice = "all";
     bool background = false;
     bool imageSelected = false;
     std::chrono::milliseconds backgroundDelay{0};
@@ -142,6 +144,8 @@ public:
             installDependency(settings_.dependencyId);
         } else if (settings_.command == "benchmark") {
             runBenchmark();
+        } else if (settings_.command == "synthetic") {
+            runSynthetic();
         } else {
             throw std::invalid_argument("Unknown command: " + settings_.command);
         }
@@ -178,6 +182,7 @@ private:
             else if (argument == "--download-runtime") setCommand("download-runtime");
             else if (argument == "--download-models") setCommand("download-models");
             else if (argument == "--benchmark") setCommand("benchmark");
+            else if (argument == "--synthetic") setCommand("synthetic");
             else if (argument == "--open-update") setCommand("open-update");
             else if (argument == "--install") {
                 setCommand("install");
@@ -193,6 +198,8 @@ private:
             else if (argument == "--iterations") settings_.iterations = parseSize(requireValue(arguments, i));
             else if (argument == "--warmup") settings_.warmupIterations = parseSize(requireValue(arguments, i), true);
             else if (argument == "--flops") settings_.flopsGflops = parsePositiveDouble(requireValue(arguments, i));
+            else if (argument == "--size") settings_.syntheticSize = parseSize(requireValue(arguments, i));
+            else if (argument == "--device") settings_.syntheticDevice = requireValue(arguments, i);
             else if (argument == "--background") settings_.background = true;
             else if (argument == "--background-delay-ms") {
                 settings_.backgroundDelay = std::chrono::milliseconds(parseSize(requireValue(arguments, i), true));
@@ -588,6 +595,50 @@ private:
         std::cout << "Results: " << prefix.string() << ".json and .csv\n";
     }
 
+    void runSynthetic() {
+        auto engine = ensureEngine();
+        const auto available = engine->availableDevices();
+        std::vector<std::string> devices;
+        if (settings_.syntheticDevice == "all") {
+            devices = available;
+        } else {
+            if (std::find(available.begin(), available.end(), settings_.syntheticDevice) == available.end()) {
+                throw std::runtime_error("Device is not available: " + settings_.syntheticDevice);
+            }
+            devices = {settings_.syntheticDevice};
+        }
+        if (devices.empty()) {
+            throw std::runtime_error("No OpenVINO devices available");
+        }
+        const double size = static_cast<double>(settings_.syntheticSize);
+        std::cout << std::fixed << std::setprecision(2);
+        std::cout << "Synthetic dense INT8 matmul: M=N=K=" << settings_.syntheticSize << " ("
+                  << 2.0 * size * size * size / 1e9 << " GFLOP per inference) | iterations: "
+                  << settings_.iterations << " | warmup: " << settings_.warmupIterations << '\n';
+        const auto results = win::runSyntheticInt8PeakTest(devices, settings_.syntheticSize,
+                                                           settings_.iterations, settings_.warmupIterations);
+        for (const auto& result : results) {
+            std::cout << (result.success ? "OK   " : "FAIL ") << result.device << '\n';
+            if (!result.success) {
+                std::cout << "     " << result.error << '\n';
+                continue;
+            }
+            std::cout << "     compile " << result.compileMs << " ms | mean " << result.meanMs
+                      << " ms | " << result.throughputFps << " FPS | " << result.achievedTops << " TOPS";
+            if (result.peakInt8Tops > 0.0) {
+                std::cout << " | peak INT8 " << result.peakInt8Tops << " TOPS ("
+                          << result.achievedTops / result.peakInt8Tops * 100.0 << "%)";
+            }
+            if (result.checksum != 0.0) {
+                std::cout << " | checksum " << result.checksum;
+            }
+            if (!result.executionNote.empty()) {
+                std::cout << " | " << result.executionNote;
+            }
+            std::cout << '\n';
+        }
+    }
+
     int interactive() {
         std::cout << "OpenVINO Workbench - native C++ benchmark and enabler\n";
         while (true) {
@@ -599,6 +650,7 @@ private:
                          "[6] Set iterations and warmup\n"
                          "[7] Install dependency or open driver page\n"
                          "[8] Toggle NPU background mode and delay\n"
+                         "[9] Synthetic INT8 peak test (dense matmul)\n"
                          "[B] Start benchmark\n"
                          "[U] Open Windows Update\n"
                          "[Q] Quit\n"
@@ -651,6 +703,14 @@ private:
                         settings_.backgroundDelay = std::chrono::milliseconds(parseSize(value, true));
                     }
                     std::cout << "NPU background mode: " << (settings_.background ? "on" : "off") << '\n';
+                } else if (command == "9") {
+                    std::cout << "Matrix size M=N=K [" << settings_.syntheticSize << "]: " << std::flush;
+                    std::string value;
+                    std::getline(std::cin, value);
+                    if (!value.empty()) {
+                        settings_.syntheticSize = parseSize(value);
+                    }
+                    runSynthetic();
                 } else if (command == "b" || command == "B") runBenchmark();
                 else if (command == "u" || command == "U") win::openWindowsUpdate();
                 else if (command == "q" || command == "Q") return 0;
@@ -671,12 +731,16 @@ private:
                      "              [--image path] [--iterations 20] [--warmup 3]\n"
                      "              [--flops <gflops>] [--background] [--background-delay-ms 10]\n"
                      "              [--output prefix]\n"
+                     "  --synthetic [--size 4096] [--device all|CPU|GPU|NPU]\n"
+                     "              [--iterations 20] [--warmup 3]\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
                      "                 --runtime-root <dir> (OpenVINO toolkit root; only the\n"
                      "                 matching Debug/Release directories are registered)\n"
                      "--flops overrides the per-model GFLOPs from config/models.json and adds\n"
                      "achieved TOPS (GFLOPs x FPS / 1000) to each benchmark result.\n"
+                     "--synthetic runs a dense INT8 matmul (M=N=K=size) per device and compares\n"
+                     "the achieved TOPS with the INT8 peak the device reports (DEVICE_GOPS).\n"
                      "Without a command the interactive menu starts. B starts the benchmark.\n";
     }
 };
