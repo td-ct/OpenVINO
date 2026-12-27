@@ -1,6 +1,7 @@
 #include "app.hpp"
 
 #include "platform.hpp"
+#include "process.hpp"
 #include "text.hpp"
 
 #include <windows.h>
@@ -174,8 +175,10 @@ struct Settings {
     std::size_t warmupIterations = 3;
     double flopsGflops = 0.0;
     std::uint64_t syntheticSize = 4096;
+    bool syntheticSizeExplicit = false;
     std::filesystem::path syntheticIrPath;
     bool syntheticCheckPrecision = true;
+    bool syntheticCpuEvidence = false;
     std::array<std::uint64_t, 3> syntheticIrShape{0, 0, 0};  // M, K, N
     std::string syntheticDevice = "all";
     std::string syntheticProfile = "manual";
@@ -371,6 +374,10 @@ public:
             runSynthetic();
         } else if (settings_.command == "auto-tune") {
             runAutoTune();
+        } else if (settings_.command == "external-tools") {
+            externalTools();
+        } else if (settings_.command == "benchdnn") {
+            runBenchdnn();
         } else if (settings_.command == "power-scheme") {
             changePowerScheme();
         } else {
@@ -414,6 +421,8 @@ private:
             else if (argument == "--benchmark" || argument == "--image-benchmark") setCommand("image-benchmark");
             else if (argument == "--synthetic" || argument == "--synthetic-benchmark") setCommand("synthetic-benchmark");
             else if (argument == "--auto-tune") setCommand("auto-tune");
+            else if (argument == "--external-tools") setCommand("external-tools");
+            else if (argument == "--benchdnn") setCommand("benchdnn");
             else if (argument == "--power-scheme") {
                 setCommand("power-scheme");
                 settings_.powerScheme = requireValue(arguments, i);
@@ -445,6 +454,7 @@ private:
             }
             else if (argument == "--size") {
                 settings_.syntheticSize = parseSize(requireValue(arguments, i));
+                settings_.syntheticSizeExplicit = true;
                 settings_.syntheticSweep = false;
                 settings_.syntheticSweepSelected = false;
                 settings_.syntheticFullSweep = false;
@@ -466,6 +476,8 @@ private:
             else if (argument == "--synthetic-ir") settings_.syntheticIrPath = pathFromUtf8(requireValue(arguments, i));
             else if (argument == "--check-precision") settings_.syntheticCheckPrecision = true;
             else if (argument == "--no-precision-check") settings_.syntheticCheckPrecision = false;
+            else if (argument == "--cpu-evidence") settings_.syntheticCpuEvidence = true;
+            else if (argument == "--no-cpu-evidence") settings_.syntheticCpuEvidence = false;
             else if (argument == "--ir-shape") settings_.syntheticIrShape = parseIrShape(requireValue(arguments, i));
             else if (argument == "--layers") {
                 settings_.syntheticLayers = parseSize(requireValue(arguments, i));
@@ -729,6 +741,7 @@ private:
                       << toString(dependency.action) << "]: "
                       << (detected ? "found" : "missing or not verified") << '\n';
         }
+        externalTools();
         for (const auto& model : models_) {
             std::cout << model.id << ": "
                       << (std::filesystem::exists(model.localPath) ? "downloaded" : "not downloaded")
@@ -934,6 +947,44 @@ private:
         printTopsSummary(topsSummary, "Image benchmark TOPS summary (best achieved per unit/configuration):");
     }
 
+    void externalTools() const {
+        std::cout << "External tools (read-only detection; nothing is installed):\n";
+        for (const auto& tool : win::detectExternalTools()) {
+            std::cout << "  " << tool.name << ": ";
+            if (tool.available) std::cout << tool.path.string();
+            else std::cout << "not found";
+            std::cout << " | " << tool.description << '\n';
+        }
+        std::cout << "OpenVINO GPU properties do not provide live EU utilization, clocks, power or temperature; "
+                     "use PresentMon/Intel telemetry separately when available.\n";
+    }
+
+    void runBenchdnn() const {
+        const auto tools = win::detectExternalTools();
+        const auto tool = std::find_if(tools.begin(), tools.end(), [](const auto& candidate) {
+            return candidate.name == "benchdnn" && candidate.available;
+        });
+        if (tool == tools.end()) {
+            throw std::runtime_error("benchdnn was not found in PATH or common install locations. "
+                                     "Install/build it separately, then rerun --benchdnn; nothing was installed.");
+        }
+        const std::uint64_t size = settings_.syntheticSizeExplicit ? settings_.syntheticSize : 1024;
+        if (size < 1 || size > 8192) {
+            throw std::invalid_argument("--benchdnn uses --size in the range 1..8192");
+        }
+        PowerBoostGuard powerBoost(settings_.boostPower);
+        const std::string dimensions = std::to_string(size);
+        const std::string arguments = "--mode=P --matmul --dt=u8:s8:f32 " + dimensions + "x" + dimensions +
+                                      ":" + dimensions + "x" + dimensions;
+        std::cout << "External benchdnn cross-check (not included in native TOPS summaries): "
+                  << tool->path << " | " << arguments << '\n';
+        const auto result = win::runProcess(tool->path.wstring(), win::utf8ToWide(arguments), true);
+        std::cout << result.output;
+        if (result.exitCode != 0) {
+            throw std::runtime_error("benchdnn exited with code " + std::to_string(result.exitCode));
+        }
+    }
+
     std::vector<std::string> resolveSyntheticDevices(IInferenceEngine& engine) const {
         const auto available = engine.availableDevices();
         std::vector<std::string> devices;
@@ -991,6 +1042,7 @@ private:
         options.npuTiles = settings.syntheticTiles;
         options.irPath = settings.syntheticIrPath;
         options.checkPrecision = settings.syntheticCheckPrecision;
+        options.checkCpuExecution = settings.syntheticCpuEvidence;
         options.m = settings.syntheticIrShape[0];
         options.k = settings.syntheticIrShape[1];
         options.n = settings.syntheticIrShape[2];
@@ -1104,6 +1156,7 @@ private:
                     applyTuningParameters(candidateSettings, search);
                     auto options = makeSyntheticOptions(candidateSettings);
                     options.checkPrecision = false;
+                    options.checkCpuExecution = false;
                     try {
                         const auto results = win::runSyntheticInt8PeakTest({device}, {search.size}, options);
                         if (!results.empty() && results.front().success && results.front().achievedTops > 0.0) {
@@ -1148,6 +1201,7 @@ private:
             applyTuningParameters(finalSettings, best);
             auto options = makeSyntheticOptions(finalSettings);
             options.checkPrecision = settings_.syntheticCheckPrecision;
+            options.checkCpuExecution = settings_.syntheticCpuEvidence;
             try {
                 const auto results = win::runSyntheticInt8PeakTest({device}, {best.size}, options);
                 if (!results.empty() && results.front().success && results.front().achievedTops > 0.0) {
@@ -1253,19 +1307,7 @@ private:
             ? std::vector<std::uint64_t>{settings_.syntheticIrShape[0]}
             : (settings_.syntheticSweep ? sweepSizes : std::vector<std::uint64_t>{settings_.syntheticSize});
         preflightSynthetic(settings_, devices, sizes);
-        win::SyntheticPeakOptions options;
-        options.iterations = settings_.iterations;
-        options.warmupIterations = settings_.warmupIterations;
-        options.layers = settings_.syntheticLayers;
-        options.requests = settings_.syntheticRequests;
-        options.npuTurbo = settings_.syntheticTurbo;
-        options.performanceHint = settings_.syntheticPerformanceHint;
-        options.npuTiles = settings_.syntheticTiles;
-        options.irPath = settings_.syntheticIrPath;
-        options.checkPrecision = settings_.syntheticCheckPrecision;
-        options.m = settings_.syntheticIrShape[0];
-        options.k = settings_.syntheticIrShape[1];
-        options.n = settings_.syntheticIrShape[2];
+        const auto options = makeSyntheticOptions(settings_);
         const auto printEffectiveParameters = [&]() {
             std::cout << "Effective synthetic parameters | profile: " << settings_.syntheticProfile
                       << " | device: " << settings_.syntheticDevice
@@ -1291,6 +1333,7 @@ private:
             else std::cout << settings_.syntheticTiles;
             std::cout << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off")
                       << " | precision check: " << (settings_.syntheticCheckPrecision ? "on" : "off")
+                      << " | CPU evidence: " << (settings_.syntheticCpuEvidence ? "on" : "off")
                       << " | memory limit: ";
             if (settings_.syntheticMemoryLimitMb == 0) std::cout << "unlimited";
             else std::cout << settings_.syntheticMemoryLimitMb << " MiB";
@@ -1337,6 +1380,17 @@ private:
             if (result.int8ExecutionVerified) {
                 std::cout << " | INT8 DPU inputs verified";
             }
+            if (!result.cpuExecutionEvidence.empty()) {
+                std::cout << " | " << result.cpuExecutionEvidence;
+            }
+            if (result.cpuAmxExecutionVerified) {
+                std::cout << " | AMX INT8 exec_type verified";
+            } else if (result.cpuInt8ExecutionVerified) {
+                std::cout << " | CPU INT8 exec_type verified (AMX not claimed)";
+            }
+            if (!result.telemetry.empty()) {
+                std::cout << " | " << result.telemetry;
+            }
         };
         const auto flushBest = [&]() {
             if (best != nullptr) {
@@ -1344,7 +1398,7 @@ private:
                 printShape(*best);
                 std::cout << " | layers " << best->layers
                           << " | requests " << best->requests << ": " << best->achievedTops << " TOPS";
-                if (best->peakInt8Tops > 0.0 && (best->plainInt8Graph || best->int8ExecutionVerified)) {
+                if (best->peakInt8Tops > 0.0 && (best->plainInt8Graph || best->int8ExecutionVerified || best->cpuInt8ExecutionVerified)) {
                     std::cout << " (" << best->achievedTops / best->peakInt8Tops * 100.0
                               << "% of peak INT8 " << best->peakInt8Tops << " TOPS)";
                 } else if (best->peakInt8Tops > 0.0) {
@@ -1385,7 +1439,7 @@ private:
             std::cout << " | compile " << result.compileMs << " ms | mean " << result.meanMs
                       << " ms | round-median " << result.medianMs << " ms | round-p95 " << result.p95Ms << " ms | "
                       << result.throughputFps << " FPS | " << result.achievedTops << " TOPS";
-            if (result.peakInt8Tops > 0.0 && (result.plainInt8Graph || result.int8ExecutionVerified)) {
+            if (result.peakInt8Tops > 0.0 && (result.plainInt8Graph || result.int8ExecutionVerified || result.cpuInt8ExecutionVerified)) {
                 std::cout << " | peak INT8 " << result.peakInt8Tops << " TOPS ("
                           << result.achievedTops / result.peakInt8Tops * 100.0 << "%)";
             } else if (result.peakInt8Tops > 0.0) {
@@ -1518,6 +1572,7 @@ private:
                         std::getline(std::cin, value);
                         if (!value.empty()) {
                             settings_.syntheticSize = parseSize(value);
+                            settings_.syntheticSizeExplicit = true;
                         }
                     } else if (choice == "f" || choice == "F") {
                         settings_.syntheticSweep = true;
@@ -1596,6 +1651,12 @@ private:
                     if (value == "on") settings_.syntheticCheckPrecision = true;
                     else if (value == "off") settings_.syntheticCheckPrecision = false;
                     else if (!value.empty()) throw std::invalid_argument("Invalid precision check value (expected on|off): " + value);
+                    std::cout << "CPU exec_type evidence (on/off) ["
+                              << (settings_.syntheticCpuEvidence ? "on" : "off") << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (value == "on") settings_.syntheticCpuEvidence = true;
+                    else if (value == "off") settings_.syntheticCpuEvidence = false;
+                    else if (!value.empty()) throw std::invalid_argument("Invalid CPU evidence value (expected on|off): " + value);
                     std::cout << "Synthetic options updated\n";
                 } else if (command == "p" || command == "P") {
                     std::cout << "Active power scheme: " << win::activePowerScheme() << '\n';
@@ -1647,9 +1708,13 @@ private:
                      "              [--layers 1] [--requests 1|auto] [--hint throughput|latency]\n"
                      "              [--tiles N] [--synthetic-ir model.xml --ir-shape MxKxN]\n"
                      "              [--check-precision|--no-precision-check]\n"
+                     "              [--cpu-evidence|--no-cpu-evidence]\n"
                      "Auto tuning (menu A, then S):\n"
                      "  --auto-tune [--device all|CPU|GPU|NPU] [--synthetic-ir model.xml]\n"
                      "              [--memory-limit-mb 4096] [--iterations 20] [--warmup 3]\n"
+                     "External tools (optional, nothing installed automatically):\n"
+                     "  --external-tools\n"
+                     "  --benchdnn [--size 1024] [--boost-power]\n"
                      "  --power-scheme <high-performance|balanced|power-saver>\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
@@ -1685,8 +1750,19 @@ private:
                      "--check-precision (default for imported NPU IR) enables profiling and\n"
                      "reports DPU input tensor types from a temporary task profile;\n"
                      "--no-precision-check avoids profiling overhead for a maximum run.\n"
-                     "INT8 peak percentages require plain-i8 or INT8 DPU inputs for every\n"
-                     "profiled MatMul task; FQ annotation alone is not proof of INT8 execution.\n"
+                     "--cpu-evidence enables opt-in CPU PERF_COUNT profiling and reports\n"
+                     "AMX INT8, VNNI INT8, other INT8, mixed/ambiguous and floating\n"
+                     "exec_type counts; mixed markers never unlock the INT8 peak gate;\n"
+                     "exec_type is evidence, not proof of the physical ISA (cross-check\n"
+                     "ONEDNN_VERBOSE=1 or an ISA A/B run). Default is off.\n"
+                     "GPU results include GPU_MEMORY_STATISTICS when provided; OpenVINO\n"
+                     "does not expose live GPU EU utilization, clocks, power or temperature.\n"
+                     "--external-tools only detects optional tools; --benchdnn runs an\n"
+                     "external oneDNN cross-check if already installed (default size 1024;\n"
+                     "no timeout, Ctrl+C cancels).\n"
+                     "INT8 peak percentages require plain-i8, verified CPU INT8 exec_type,\n"
+                     "or INT8 DPU inputs for every profiled MatMul task; FQ annotation alone\n"
+                     "is not proof of INT8 execution.\n"
                      "--requests N|auto runs N asynchronous requests; auto queries\n"
                      "OPTIMAL_NUMBER_OF_INFER_REQUESTS (default 1). --hint selects\n"
                      "throughput or latency; --tiles N sets NPU_TILES only on NPU.\n"

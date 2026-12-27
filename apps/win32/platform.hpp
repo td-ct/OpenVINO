@@ -48,6 +48,15 @@ struct HardwareInfo {
 };
 
 HardwareInfo queryHardwareInfo();
+
+struct ExternalToolStatus {
+    std::string name;
+    std::filesystem::path path;
+    bool available = false;
+    std::string description;
+};
+
+std::vector<ExternalToolStatus> detectExternalTools();
 std::vector<std::string> openVinoDeviceDetails(const std::string& device);
 
 // Windows power scheme (system-wide setting, changed only on explicit request).
@@ -76,6 +85,7 @@ struct SyntheticPeakOptions {
     std::int64_t npuTiles = -1;   // -1 = plugin default; otherwise NPU_TILES
     std::filesystem::path irPath;  // optional static quantized OpenVINO IR; empty = generated graph
     bool checkPrecision = true;   // imported NPU IR: collect profiling evidence (may add overhead)
+    bool checkCpuExecution = false;  // CPU: collect exec_type evidence (opt-in, may add overhead)
     std::uint64_t m = 0;          // imported IR dimensions; MxK input, KxN weights
     std::uint64_t n = 0;
     std::uint64_t k = 0;
@@ -92,6 +102,10 @@ struct SyntheticPeakResult {
     bool plainInt8Graph = false;       // plain i8 operands, not proof of plugin execution precision
     bool int8ExecutionVerified = false;  // task-profile INT8 evidence for every profiled MatMul DPU task
     std::string precisionEvidence;     // profiling summary; empty when unavailable
+    std::string cpuExecutionEvidence;  // CPU MatMul exec_type classification; empty when not requested
+    bool cpuInt8ExecutionVerified = false;  // all profiled CPU MatMuls report INT8 exec_type
+    bool cpuAmxExecutionVerified = false;   // all profiled CPU MatMuls report AMX INT8 exec_type
+    std::string telemetry;            // device telemetry explicitly available from the plugin
     bool success = false;
     std::string error;
     std::string executionNote;  // which graph variant was executed

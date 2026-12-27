@@ -206,6 +206,8 @@ std::vector<std::string> openVinoDeviceDetails(const std::string& device) {
         add("uarch", "GPU_UARCH_VERSION");
         add("total memory (bytes)", "GPU_DEVICE_TOTAL_MEM_SIZE");
         add("cacheline size (bytes)", "GPU_CACHELINE_SIZE");
+        add("memory statistics", "GPU_MEMORY_STATISTICS");
+        lines.push_back("telemetry scope: at most memory statistics; live EU utilization/clocks/power/temperature are not exposed by OpenVINO GPU");
     }
     if (device == "NPU") {
         add("platform", "NPU_PLATFORM");
@@ -742,6 +744,83 @@ void collectPrecisionEvidence(ov::InferRequest& request, SyntheticPeakResult& re
     }
 }
 
+void collectCpuExecutionEvidence(ov::InferRequest& request, SyntheticPeakResult& result) {
+    result.cpuInt8ExecutionVerified = false;
+    result.cpuAmxExecutionVerified = false;
+    try {
+        const auto profiling = request.get_profiling_info();
+        std::size_t matmulCount = 0;
+        std::size_t amxInt8Count = 0;
+        std::size_t vnniInt8Count = 0;
+        std::size_t otherInt8Count = 0;
+        std::size_t mixedCount = 0;
+        std::size_t floatingCount = 0;
+        std::size_t otherCount = 0;
+        std::ostringstream examples;
+        for (const auto& info : profiling) {
+            const std::string nodeType = asciiLower(info.node_type);
+            const std::string nodeName = asciiLower(info.node_name);
+            if (nodeType.find("matmul") == std::string::npos &&
+                nodeName.find("matmul") == std::string::npos) {
+                continue;
+            }
+            ++matmulCount;
+            const std::string execType = asciiLower(info.exec_type);
+            const bool hasInt8Marker = execType.find("int8") != std::string::npos ||
+                                       execType.find("i8") != std::string::npos ||
+                                       execType.find("u8") != std::string::npos ||
+                                       execType.find("s8") != std::string::npos;
+            const bool hasFloatingMarker = execType.find("fp16") != std::string::npos ||
+                                           execType.find("f16") != std::string::npos ||
+                                           execType.find("fp32") != std::string::npos ||
+                                           execType.find("f32") != std::string::npos ||
+                                           execType.find("bf16") != std::string::npos;
+            const bool isAmx = execType.find("amx") != std::string::npos;
+            const bool isVnni = execType.find("vnni") != std::string::npos;
+            if (hasInt8Marker && hasFloatingMarker) {
+                // For example u8:s8:f32 can describe inputs/accumulation rather
+                // than a pure compute type. Keep it out of the verified-INT8 gate.
+                ++mixedCount;
+            } else if (hasInt8Marker && isAmx) {
+                ++amxInt8Count;
+            } else if (hasInt8Marker && isVnni) {
+                ++vnniInt8Count;
+            } else if (hasInt8Marker) {
+                ++otherInt8Count;
+            } else if (hasFloatingMarker) {
+                ++floatingCount;
+            } else {
+                ++otherCount;
+            }
+            if (matmulCount <= 3) {
+                if (matmulCount > 1) {
+                    examples << ", ";
+                }
+                examples << info.node_name << "=" << info.exec_type;
+            }
+        }
+        std::ostringstream summary;
+        summary << "CPU MatMul exec_type: AMX INT8 " << amxInt8Count
+                << ", VNNI INT8 " << vnniInt8Count
+                << ", other INT8 " << otherInt8Count
+                << ", mixed/ambiguous " << mixedCount
+                << ", floating " << floatingCount
+                << ", other " << otherCount;
+        if (matmulCount == 0) {
+            summary << " (no MatMul entries)";
+        } else if (!examples.str().empty()) {
+            summary << " [" << examples.str() << "]";
+        }
+        summary << " | exec_type evidence only; cross-check ONEDNN_VERBOSE=1 or an ISA A/B run";
+        result.cpuExecutionEvidence = summary.str();
+        const std::size_t int8Count = amxInt8Count + vnniInt8Count + otherInt8Count;
+        result.cpuInt8ExecutionVerified = matmulCount > 0 && int8Count == matmulCount;
+        result.cpuAmxExecutionVerified = matmulCount > 0 && amxInt8Count == matmulCount;
+    } catch (const std::exception& error) {
+        result.cpuExecutionEvidence = std::string("CPU profiling unavailable: ") + error.what();
+    }
+}
+
 SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<ov::Model>& model,
                                          const std::string& device, const std::string& graphNote,
                                          std::uint64_t size, bool plainInt8Graph,
@@ -773,6 +852,9 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
         if (options.requests == 0 || requestCount > 1) {
             configuration.emplace("PERFORMANCE_HINT_NUM_REQUESTS",
                                   ov::Any{static_cast<std::uint32_t>(requestCount)});
+        }
+        if (device == "CPU" && options.checkCpuExecution) {
+            configuration.emplace("PERF_COUNT", ov::Any{true});
         }
         if (device == "NPU") {
             // NPU-only properties: other plugins reject unknown config keys at
@@ -839,11 +921,24 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
         if (!options.irPath.empty() && device == "NPU" && options.checkPrecision) {
             collectPrecisionEvidence(requests.front(), result);
         }
+        if (device == "CPU" && options.checkCpuExecution) {
+            collectCpuExecutionEvidence(requests.front(), result);
+        }
         const double flopsPerInference = options.irPath.empty()
             ? computeSyntheticFlops(size, options.layers)
             : computeSyntheticFlops(options.m, options.n, options.k, options.layers);
         result.achievedTops = computeAchievedTops(flopsPerInference, result.throughputFps);
         result.peakInt8Tops = devicePeakInt8Tops(core, device);
+        if (device == "GPU") {
+            std::string statistics = compiledProperty(compiled, "GPU_MEMORY_STATISTICS");
+            if (statistics.empty()) {
+                statistics = coreProperty(core, device, "GPU_MEMORY_STATISTICS");
+            }
+            result.telemetry = statistics.empty()
+                ? "GPU telemetry: memory statistics unavailable; live EU/clock/power/temperature not exposed by OpenVINO"
+                : "GPU memory statistics: " + statistics +
+                  " | live EU/clock/power/temperature not exposed by OpenVINO";
+        }
         const auto outputTensor = requests.front().get_output_tensor();
         if (outputTensor.get_element_type() == ov::element::i8) {
             const auto* outputData = outputTensor.data<std::int8_t>();

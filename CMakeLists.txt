@@ -41,6 +41,7 @@ if(WIN32 AND OVWB_WITH_OPENVINO)
 
     add_executable(OpenVINOWorkbench
         apps/win32/app.cpp
+        apps/win32/external_tools.cpp
         apps/win32/file_dialog.cpp
         apps/win32/hardware.cpp
         apps/win32/main.cpp
