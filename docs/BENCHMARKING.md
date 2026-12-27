@@ -59,19 +59,41 @@ Daraus folgt keine garantierte minimale Leistungsaufnahme. Für Energievergleich
 
 ## Synthetischer INT8-Peak-Test
 
-`--synthetic` (Menü `9`) misst dichte Matrixmultiplikation ohne Modelldatei: M=N=K, eine Inferenz entspricht 2·M·N·K FLOP. Die App baut den Graphen zur Laufzeit über die OpenVINO-Opset-API, füllt die Eingabe einmal vor der Messung und misst nur die Inferenzen im Throughput-Modus.
+`--synthetic-benchmark` (Alias `--synthetic`, Menü `S`; Optionen über Menü `9` und `L`) misst dichte Matrixmultiplikation ohne Modelldatei. Die App baut den Graphen zur Laufzeit über die OpenVINO-Opset-API, füllt jede Request-Eingabe vor der Messung und schließt Compile- und Warmup-Zeit aus der gemessenen Wandzeit aus.
 
-- **Standard ist ein Größen-Sweep** über 512, 1000, 1024, 2048 und 4096 pro Gerät; 1000 ist eine bewusst nicht-aligned Referenz (kein Vielfaches von 32), um Kantenverluste gegen die aligned Größe 1024 sichtbar zu machen. Pro Gerät folgt eine BEST-Zeile mit der größten erreichten TOPS und Auslastung. `--size N` misst stattdessen eine einzelne Größe, `--sweep` erzwingt die Leiter explizit. Zulässig sind 64–8192.
-- Erreichte TOPS = 2·M·N·K · FPS / 10¹², daneben der INT8-Peak aus `DEVICE_GOPS` und die Auslastung in Prozent.
-- Graph-Auswahl pro Gerät und Größe: zuerst dichte Matmul mit reinen i8-Operanden; lehnt das Plugin diese ab (NPU/VPUX-Compiler), fällt die App automatisch auf einen FakeQuantize-annotierten FP32-Graphen zurück. Die verwendete Variante steht in jeder Ergebniszeile (`graph: ...`).
-- Die Checksumme (Summe der Ausgabewerte) ist eine Plausibilitätskontrolle, dass tatsächlich gerechnet wurde.
-- **Messunsicherheit:** Einzelwerte schwanken zwischen Läufen deutlich (Taktzustand, Auslastung des Systems). Der Sweep zeigt das Profil über Größen, ersetzt aber keine wiederholten Messungen mit mehr Iterationen.
+### Native Messoptionen
 
-Verifiziert auf Core Ultra 7 355 mit OpenVINO 2026.3.1:
+| Option | Bedeutung |
+|---|---|
+| `--layers N` | Verkettet `N` statische MatMuls mit jeweils eigener Gewichtsmatrix (`1..64`, Standard `1`). Die Formel pro Inferenz ist `2·M·N·K·L`; im nativen Turm gilt `M=N=K=size`. |
+| `--requests N|auto` | Startet pro Runde `N` InferRequests asynchron und aggregiert deren Durchsatz. `auto` liest `OPTIMAL_NUMBER_OF_INFER_REQUESTS` zunächst am Gerät und nach dem Kompilieren am kompilierten Modell. Standard ist weiterhin `1`. |
+| `--hint throughput|latency` | Setzt `PERFORMANCE_HINT`; Standard ist `throughput`. `latency` ist für kleine NPU-/Decode-Größen interessant. |
+| `--tiles N` | Setzt `NPU_TILES` nur bei NPU-Kompilaten. `-1`/Default überlässt die Tilung dem Plugin; der Systemcheck zeigt `NPU_MAX_TILES`. |
+| `--full-sweep` | Erweitert die Standardleiter `512, 1000, 1024, 2048, 4096` zu `1, 16, 64, 128, 256, 512, 768, 1000, 1024, 1536, 2048, 3072, 4096`. `1000` bleibt die nicht-aligned Referenz neben `1024`. |
+| `--size N` | Misst eine einzelne Größe statt einer Leiter; zulässig sind jetzt `1..8192`. |
 
-- CPU und GPU liefern bei reinen i8-Operanden bit-identische Checksummen, rechnen also nachweislich integer (echtes INT8).
-- Die NPU akzeptiert nur den FQ-Graphen. Vergleichsmessungen mit `INFERENCE_PRECISION_HINT` f16 gegen i8 ergaben identische Checksummen und Laufzeiten: Die NPU führt diesen Graphen in FP16 aus, der i8-Hint wird nicht honoriert. Der NPU-Wert bildet daher den FP16-Pfad ab, nicht den INT8-Peak.
-- Ohne Effekt auf die NPU-Ausführung blieben: FQ in Quantized- und Real-Domain, 255/256 Levels, per-Tensor- und per-Channel-Gewichtsquantisierung, 4D-Aktivierung (1x1-Conv-Mapping) und der i8-Inference-Precision-Hint. Ein echter INT8-Pfad auf der NPU erfordert vermutlich ein NNCF-quantisiertes Referenzmodell und ist offen.
+Die Ausgabe enthält Layer- und Request-Zahl, den gemeldeten Optimalwert, Compile-Zeit, FPS und TOPS. `mean` ist die Wandzeit geteilt durch alle abgeschlossenen Inferenzen. `round-median` und `round-p95` sind die Zeiten der asynchronen Runden, normalisiert durch die Request-Zahl; sie sind bei mehreren Requests **keine einzelnen Request-Latenzen**. Dadurch lassen sich Plateau und Streuung besser beurteilen als anhand eines einzelnen Burst-Werts.
+
+Für `N` Requests werden pro Runde `N` Inferenzen abgeschlossen; FPS und TOPS werden über alle Requests aggregiert. Die Geräte laufen bei `--device all` nacheinander im selben Prozess. Für das Reproduktionsprotokoll sind separate Aufrufe mit `--device CPU`, `--device GPU` und `--device NPU` zu verwenden. Netzteil, `--boost-power` (opt-in) und ausreichend Warmup/Iterationen (zum Beispiel `--warmup 10 --iterations 50`) sind für Maximalmessungen vorgesehen.
+
+**Speicher:** Ein Quadrat-Turm benötigt `L·size²` Gewichte pro Graph. Plain-i8 benötigt ein Byte pro Gewicht, der FQ-Fallback vier Bytes pro Gewicht zusätzlich zu den Plugin-Kopien. Große Full-Sweep-Stufen mit `L=16` können daher mehrere GB benötigen; zuerst mit `--size 256` oder `--size 1024` und kleinerem `L` testen.
+
+### Graph-Auswahl und Precisionsgrenzen
+
+- Zuerst wird ein Turm mit reinen i8-Operanden versucht. Lehnt das Plugin diesen ab (bei der NPU/VPUX ist das der erwartete Fall), folgt automatisch ein FakeQuantize-annotierter FP32-Turm. Die verwendete Variante steht in jeder Zeile unter `graph: ...`.
+- Der INT8-Peak aus `DEVICE_GOPS` und die prozentuale Auslastung werden nur beim Plain-i8-Graphen ausgegeben. Beim FQ-Fallback steht der Peak nur als **Referenz**; die App behaupten dann keine native INT8-Ausführung.
+- Die Checksumme ist eine Plausibilitätskontrolle, kein Precisionsnachweis. Bei langen Türmen kann sie durch Wertebereich/Overflow ebenfalls wenig aussagekräftig sein.
+- **Messunsicherheit:** Taktzustand, Thermik, Systemauslastung und Turbo-Überschwingen verändern Einzelwerte. Ein Plateau sollte über mindestens etwa 20 gemessene Runden stabil sein; der beste Wert darf nicht allein aus dem ersten Burst stammen.
+
+Bisher auf Core Ultra 7 355 mit OpenVINO 2026.3.1 verifiziert:
+
+- CPU und GPU liefern bei den ursprünglichen einzelnen Plain-i8-MatMuls bit-identische Checksummen und rechnen nachweislich integer. Die neuen Turm- und Async-Pfade wurden auf CPU, GPU und NPU mit echten Läufen smoke-getestet; das ist noch keine Plateau-/Peak-Zertifizierung.
+- Die NPU akzeptiert nur den FQ-Graphen. Frühere Vergleichsmessungen mit `INFERENCE_PRECISION_HINT` f16 gegen i8 ergaben identische Checksummen und Laufzeiten: Die NPU führt diesen Graphen in FP16 aus. Der NPU-FQ-Wert bildet daher weiterhin nicht den INT8-Peak ab.
+- Ohne Effekt auf die NPU-Ausführung blieben: FQ in Quantized- und Real-Domain, 255/256 Levels, per-Tensor- und per-Channel-Gewichtsquantisierung, 4D-Aktivierung (1x1-Conv-Mapping) und der i8-Inference-Precision-Hint. Ein echter INT8-Pfad auf der NPU erfordert weiterhin ein NNCF-quantisiertes Referenzmodell und ist offen.
+
+### Externe Referenzmessungen
+
+Das native Feature ersetzt nicht alle Werkzeuge aus dem externen Reproduktionsprotokoll: `benchdnn` für AMX/P-Core-Pinning und BF16, dynamisches Batching sowie rechteckige M/N/K- und separate K-Leitern bleiben externe `benchmark_app`-Messungen. Ein NNCF-quantisierter ONNX-/IR-Turm für echte NPU-INT8-Messung wird nicht mitgeliefert; die App bleibt bewusst ohne Python-Abhängigkeit. Diese Messergebnisse dürfen nicht mit den nativen FQ-Fallback-Werten vermischt werden.
 
 ## Leistungszustand (NPU-Turbo und Energieschema)
 

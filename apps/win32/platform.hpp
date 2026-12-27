@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -64,28 +65,44 @@ struct PowerBoostState {
 bool beginPowerBoost(PowerBoostState& state);
 void endPowerBoost(const PowerBoostState& state);
 
+struct SyntheticPeakOptions {
+    std::size_t iterations = 20;
+    std::size_t warmupIterations = 3;
+    std::size_t layers = 1;       // number of chained M=N=K MatMul operations
+    std::size_t requests = 1;     // 0 = use OPTIMAL_NUMBER_OF_INFER_REQUESTS
+    bool npuTurbo = true;
+    std::string performanceHint = "throughput";  // throughput | latency
+    std::int64_t npuTiles = -1;   // -1 = plugin default; otherwise NPU_TILES
+};
+
 struct SyntheticPeakResult {
     std::string device;
+    std::string deviceName;
     std::uint64_t size = 0;      // matrix dimension M=N=K of this run
+    std::size_t layers = 1;
+    std::size_t requests = 1;     // requests actually used for the measurement
+    std::size_t optimalRequests = 0;  // 0 when the plugin does not report a value
+    bool plainInt8Graph = false;       // plain i8 operands, not proof of plugin execution precision
     bool success = false;
     std::string error;
     std::string executionNote;  // which graph variant was executed
     double compileMs = 0.0;
-    double meanMs = 0.0;
-    double throughputFps = 0.0;
+    double wallMs = 0.0;
+    double meanMs = 0.0;         // wall time / completed inferences
+    double medianMs = 0.0;       // per-round time normalized by request count
+    double p95Ms = 0.0;
+    double throughputFps = 0.0;  // aggregate across all requests
     double achievedTops = 0.0;
     double peakInt8Tops = 0.0;   // 0 when the device does not report DEVICE_GOPS
     double checksum = 0.0;       // sum of output values, 0 when not computed
 };
 
-// Runs a dense INT8 matmul (M=N=K=size) for every device/size pair and
+// Runs a dense INT8 MatMul tower (M=N=K=size) for every device/size pair and
 // reports the achieved TOPS next to the INT8 peak the device reports via
 // DEVICE_GOPS. Results are ordered device-major, then size.
 std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std::string>& devices,
                                                           const std::vector<std::uint64_t>& sizes,
-                                                          std::size_t iterations,
-                                                          std::size_t warmupIterations,
-                                                          bool npuTurbo);
+                                                          const SyntheticPeakOptions& options);
 
 class WinHttpDownloader final : public IDownloader {
 public:

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -80,5 +81,8 @@ private:
 LatencyStats calculateLatencyStats(std::vector<double> samples);
 
 double computeAchievedTops(double flopsPerInference, double throughputFps);
+
+// FLOPs for a square M=N=K MatMul tower with the given number of layers.
+double computeSyntheticFlops(std::uint64_t size, std::size_t layers);
 
 }

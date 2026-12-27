@@ -12,11 +12,14 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ovwb::win {
 namespace {
@@ -179,6 +182,7 @@ std::vector<std::string> openVinoDeviceDetails(const std::string& device) {
         }
     };
     add("full name", "FULL_DEVICE_NAME");
+    add("optimal infer requests", "OPTIMAL_NUMBER_OF_INFER_REQUESTS");
     add("type", "DEVICE_TYPE");
     add("capabilities", "OPTIMIZATION_CAPABILITIES");
     try {
@@ -223,34 +227,63 @@ struct SyntheticModelStorage {
     std::vector<float> floatWeights;
 };
 
-// Dense INT8 matmul with plain i8 operands. Plugins that execute integer
-// math natively (CPU, GPU) run this as true INT8; the NPU/VPUX compiler
-// rejects plain i8 MatMul operands, hence the fallback below.
-std::shared_ptr<ov::Model> buildPlainInt8MatmulModel(std::uint64_t size, SyntheticModelStorage& storage) {
+std::size_t syntheticWeightCount(std::uint64_t size, std::size_t layers) {
+    if (size == 0 || layers == 0) {
+        throw std::invalid_argument("Synthetic matrix size and layer count must be greater than zero");
+    }
     const std::size_t n = static_cast<std::size_t>(size);
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    if (n > maximum / n) {
+        throw std::overflow_error("Synthetic matrix dimensions overflow the host size type");
+    }
+    const std::size_t square = n * n;
+    if (layers > maximum / square) {
+        throw std::overflow_error("Synthetic MatMul tower is too large for the host size type");
+    }
+    return square * layers;
+}
+
+// Dense INT8 MatMul tower with plain i8 operands. Plugins that execute integer
+// math natively (CPU, GPU) can run this as true INT8; the NPU/VPUX compiler
+// rejects plain i8 MatMul operands, hence the fallback below. Every layer has
+// its own constant weight matrix and consumes the previous layer's output.
+std::shared_ptr<ov::Model> buildPlainInt8MatmulModel(std::uint64_t size, std::size_t layers,
+                                                      SyntheticModelStorage& storage) {
+    const std::size_t weightCount = syntheticWeightCount(size, layers);
+    const std::size_t n = static_cast<std::size_t>(size);
+    const std::size_t layerWeightCount = weightCount / layers;
     const ov::Shape shape{n, n};
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, shape);
-    storage.int8Weights.resize(n * n);
+    storage.int8Weights.resize(weightCount);
     for (std::size_t i = 0; i < storage.int8Weights.size(); ++i) {
         const auto mixed = static_cast<std::uint32_t>(i * 2654435761u);
         storage.int8Weights[i] = static_cast<std::int8_t>(mixed >> 24);
     }
-    // Only the exported Constant(type, shape, void*) constructor is used:
-    // the inline template constructors (Constant::create, vector<T> overload)
-    // instantiate OPENVINO_THROW and import the ov::Exception::default_msg
-    // data symbol, which breaks /DELAYLOAD linking (LNK1194).
-    const auto constant = std::make_shared<ov::op::v0::Constant>(ov::element::i8, shape,
-                                                                 storage.int8Weights.data());
-    auto matmul = std::make_shared<ov::op::v0::MatMul>(input, constant, false, false);
-    auto result = std::make_shared<ov::op::v0::Result>(matmul);
+    std::shared_ptr<ov::Node> current = input;
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        // Only the exported Constant(type, shape, void*) constructor is used:
+        // the inline template constructors (Constant::create, vector<T> overload)
+        // instantiate OPENVINO_THROW and import the ov::Exception::default_msg
+        // data symbol, which breaks /DELAYLOAD linking (LNK1194).
+        const auto constant = std::make_shared<ov::op::v0::Constant>(
+            ov::element::i8, shape, storage.int8Weights.data() + layer * layerWeightCount);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(current, constant, false, false);
+        current = matmul;
+    }
+    auto result = std::make_shared<ov::op::v0::Result>(current);
     return std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
 }
 
-// Fallback graph for plugins that reject plain i8 operands: FP32 matmul with
-// symmetric FakeQuantize annotation (real domain [-1, 1], 255 levels =
-// scale 1/127 with integer zero point).
-std::shared_ptr<ov::Model> buildQuantizedMatmulModel(std::uint64_t size, SyntheticModelStorage& storage) {
+// Fallback graph for plugins that reject plain i8 operands: FP32 MatMul chain
+// with symmetric FakeQuantize annotation (real domain [-1, 1], 255 levels =
+// scale 1/127 with integer zero point). This is not proof of native INT8
+// execution; the graph note and the device-specific verification below remain
+// necessary when interpreting TOPS.
+std::shared_ptr<ov::Model> buildQuantizedMatmulModel(std::uint64_t size, std::size_t layers,
+                                                      SyntheticModelStorage& storage) {
+    const std::size_t weightCount = syntheticWeightCount(size, layers);
     const std::size_t n = static_cast<std::size_t>(size);
+    const std::size_t layerWeightCount = weightCount / layers;
     const ov::Shape shape{n, n};
     static const float limitLow = -1.0F;
     static const float limitHigh = 1.0F;
@@ -262,15 +295,19 @@ std::shared_ptr<ov::Model> buildQuantizedMatmulModel(std::uint64_t size, Synthet
                                                           scalar(&limitLow), scalar(&limitHigh), 255);
     };
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-    storage.floatWeights.resize(n * n);
+    storage.floatWeights.resize(weightCount);
     for (std::size_t i = 0; i < storage.floatWeights.size(); ++i) {
         const auto mixed = static_cast<std::uint32_t>(i * 2654435761u);
         storage.floatWeights[i] = (static_cast<float>(mixed >> 24) - 128.0F) / 128.0F;
     }
-    const auto constant = std::make_shared<ov::op::v0::Constant>(ov::element::f32, shape,
-                                                                 storage.floatWeights.data());
-    auto matmul = std::make_shared<ov::op::v0::MatMul>(quantize(input), quantize(constant), false, false);
-    auto result = std::make_shared<ov::op::v0::Result>(matmul);
+    std::shared_ptr<ov::Node> current = input;
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        const auto constant = std::make_shared<ov::op::v0::Constant>(
+            ov::element::f32, shape, storage.floatWeights.data() + layer * layerWeightCount);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(quantize(current), quantize(constant), false, false);
+        current = matmul;
+    }
+    auto result = std::make_shared<ov::op::v0::Result>(current);
     return std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
 }
 
@@ -289,26 +326,135 @@ double devicePeakInt8Tops(ov::Core& core, const std::string& device) {
     return 0.0;
 }
 
+std::string printedProperty(const ov::Any& value) {
+    std::ostringstream out;
+    value.print(out);
+    return out.str();
+}
+
+std::string coreProperty(ov::Core& core, const std::string& device, const std::string& name) {
+    try {
+        return printedProperty(core.get_property(device, name));
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+std::string compiledProperty(const ov::CompiledModel& compiled, const std::string& name) {
+    try {
+        return printedProperty(compiled.get_property(name));
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+std::size_t parseRequestCount(const std::string& text) {
+    std::istringstream input(text);
+    unsigned long long value = 0;
+    input >> value;
+    if (!input) {
+        return 0;
+    }
+    input >> std::ws;
+    if (!input.eof() || value == 0 || value > 64) {
+        return 0;
+    }
+    return static_cast<std::size_t>(value);
+}
+
+void fillSyntheticInput(ov::InferRequest& request) {
+    auto inputTensor = request.get_input_tensor();
+    const std::size_t inputCount = inputTensor.get_size();
+    if (inputTensor.get_element_type() == ov::element::i8) {
+        auto* inputData = inputTensor.data<std::int8_t>();
+        for (std::size_t i = 0; i < inputCount; ++i) {
+            const auto mixed = static_cast<std::uint32_t>(i * 2246822519u);
+            inputData[i] = static_cast<std::int8_t>(mixed >> 24);
+        }
+    } else if (inputTensor.get_element_type() == ov::element::f32) {
+        auto* inputData = inputTensor.data<float>();
+        for (std::size_t i = 0; i < inputCount; ++i) {
+            const auto mixed = static_cast<std::uint32_t>(i * 2246822519u);
+            inputData[i] = (static_cast<float>(mixed >> 24) - 128.0F) / 128.0F;
+        }
+    } else {
+        throw std::runtime_error("Unexpected synthetic model input type");
+    }
+}
+
+// Start every request before waiting for any of them. If starting or waiting
+// fails, all requests that were started are still drained before the error is
+// propagated, so no request is destroyed while its inference is active.
+void runAsyncRound(std::vector<ov::InferRequest>& requests) {
+    std::vector<bool> started(requests.size(), false);
+    std::exception_ptr error;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        try {
+            requests[i].start_async();
+            started[i] = true;
+        } catch (...) {
+            error = std::current_exception();
+            break;
+        }
+    }
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        if (!started[i]) {
+            continue;
+        }
+        try {
+            requests[i].wait();
+        } catch (...) {
+            if (!error) {
+                error = std::current_exception();
+            }
+        }
+    }
+    if (error) {
+        std::rethrow_exception(error);
+    }
+}
+
 SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<ov::Model>& model,
                                          const std::string& device, const std::string& graphNote,
-                                         std::uint64_t size,
-                                         std::size_t iterations, std::size_t warmupIterations,
-                                         bool npuTurbo) {
+                                         std::uint64_t size, bool plainInt8Graph,
+                                         const SyntheticPeakOptions& options) {
     SyntheticPeakResult result;
     result.device = device;
+    result.deviceName = coreProperty(core, device, "FULL_DEVICE_NAME");
     result.size = size;
+    result.layers = options.layers;
+    result.plainInt8Graph = plainInt8Graph;
+    result.optimalRequests = parseRequestCount(coreProperty(core, device, "OPTIMAL_NUMBER_OF_INFER_REQUESTS"));
     result.executionNote = graphNote;
     try {
         ov::AnyMap configuration;
-        configuration.emplace(ov::hint::performance_mode.name(), ov::hint::PerformanceMode::THROUGHPUT);
-        if (device == "NPU") {
-            // NPU-only property: other plugins reject unknown config keys at
-            // compile time, so CPU/GPU never see it.
-            configuration.emplace(ov::intel_npu::turbo.name(), npuTurbo);
+        // String Anys avoid inline enum/property conversion paths that can
+        // import ov::Exception::default_msg and break /DELAYLOAD linking.
+        configuration.emplace("PERFORMANCE_HINT",
+                              options.performanceHint == "latency" ? "LATENCY" : "THROUGHPUT");
+        std::size_t requestCount = options.requests;
+        if (requestCount == 0) {
+            requestCount = result.optimalRequests == 0 ? 1 : result.optimalRequests;
         }
-        // Compile with a retry that drops the turbo key: some drivers reject
-        // it, and the size ladder must keep working on every device in both
-        // turbo states.
+        if (requestCount == 0 || requestCount > 64) {
+            throw std::invalid_argument("Synthetic request count must be between 1 and 64");
+        }
+        // Keep the historical default compile configuration for one request;
+        // explicit multi-request and auto modes provide the hint to the plugin.
+        if (options.requests == 0 || requestCount > 1) {
+            configuration.emplace("PERFORMANCE_HINT_NUM_REQUESTS",
+                                  ov::Any{static_cast<std::uint32_t>(requestCount)});
+        }
+        if (device == "NPU") {
+            // NPU-only properties: other plugins reject unknown config keys at
+            // compile time, so CPU/GPU never see them.
+            configuration.emplace(ov::intel_npu::turbo.name(), options.npuTurbo);
+            if (options.npuTiles >= 0) {
+                configuration.emplace("NPU_TILES", ov::Any{options.npuTiles});
+            }
+        }
+        // Compile with a retry that drops only the turbo key: some drivers
+        // reject it, while the request/hint/tile settings must be preserved.
         const auto compileStart = std::chrono::steady_clock::now();
         auto compiled = [&]() -> ov::CompiledModel {
             try {
@@ -317,47 +463,51 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
                 if (device != "NPU") {
                     throw;
                 }
-                ov::AnyMap fallbackConfiguration;
-                fallbackConfiguration.emplace(ov::hint::performance_mode.name(),
-                                              ov::hint::PerformanceMode::THROUGHPUT);
+                ov::AnyMap fallbackConfiguration = configuration;
+                fallbackConfiguration.erase(ov::intel_npu::turbo.name());
                 result.executionNote += " | turbo key rejected, ran without";
                 return core.compile_model(model, device, fallbackConfiguration);
             }
         }();
         result.compileMs = elapsedMs(compileStart, std::chrono::steady_clock::now());
-        auto request = compiled.create_infer_request();
-        auto inputTensor = request.get_input_tensor();
-        const std::size_t inputCount = inputTensor.get_size();
-        if (inputTensor.get_element_type() == ov::element::i8) {
-            auto* inputData = inputTensor.data<std::int8_t>();
-            for (std::size_t i = 0; i < inputCount; ++i) {
-                const auto mixed = static_cast<std::uint32_t>(i * 2246822519u);
-                inputData[i] = static_cast<std::int8_t>(mixed >> 24);
+        const std::size_t compiledOptimal =
+            parseRequestCount(compiledProperty(compiled, "OPTIMAL_NUMBER_OF_INFER_REQUESTS"));
+        if (compiledOptimal > 0) {
+            result.optimalRequests = compiledOptimal;
+            if (options.requests == 0) {
+                requestCount = compiledOptimal;
             }
-        } else if (inputTensor.get_element_type() == ov::element::f32) {
-            auto* inputData = inputTensor.data<float>();
-            for (std::size_t i = 0; i < inputCount; ++i) {
-                const auto mixed = static_cast<std::uint32_t>(i * 2246822519u);
-                inputData[i] = (static_cast<float>(mixed >> 24) - 128.0F) / 128.0F;
-            }
-        } else {
-            throw std::runtime_error("Unexpected synthetic model input type");
         }
-        for (std::size_t i = 0; i < warmupIterations; ++i) {
-            request.infer();
+        result.requests = requestCount;
+        std::vector<ov::InferRequest> requests;
+        requests.reserve(requestCount);
+        for (std::size_t i = 0; i < requestCount; ++i) {
+            requests.push_back(compiled.create_infer_request());
+            fillSyntheticInput(requests.back());
         }
+        for (std::size_t i = 0; i < options.warmupIterations; ++i) {
+            runAsyncRound(requests);
+        }
+        std::vector<double> roundSamples;
+        roundSamples.reserve(options.iterations);
         const auto wallStart = std::chrono::steady_clock::now();
-        for (std::size_t i = 0; i < iterations; ++i) {
-            request.infer();
+        for (std::size_t i = 0; i < options.iterations; ++i) {
+            const auto roundStart = std::chrono::steady_clock::now();
+            runAsyncRound(requests);
+            const auto roundEnd = std::chrono::steady_clock::now();
+            roundSamples.push_back(elapsedMs(roundStart, roundEnd) / static_cast<double>(requestCount));
         }
-        const double wallMs = elapsedMs(wallStart, std::chrono::steady_clock::now());
-        result.meanMs = wallMs / static_cast<double>(iterations);
-        result.throughputFps = wallMs > 0.0 ? iterations * 1000.0 / wallMs : 0.0;
-        const double flopsPerInference = 2.0 * static_cast<double>(size) * static_cast<double>(size) *
-                                         static_cast<double>(size);
+        result.wallMs = elapsedMs(wallStart, std::chrono::steady_clock::now());
+        const double completed = static_cast<double>(options.iterations) * static_cast<double>(requestCount);
+        result.meanMs = result.wallMs / completed;
+        const auto stats = calculateLatencyStats(roundSamples);
+        result.medianMs = stats.medianMs;
+        result.p95Ms = stats.p95Ms;
+        result.throughputFps = result.wallMs > 0.0 ? completed * 1000.0 / result.wallMs : 0.0;
+        const double flopsPerInference = computeSyntheticFlops(size, options.layers);
         result.achievedTops = computeAchievedTops(flopsPerInference, result.throughputFps);
         result.peakInt8Tops = devicePeakInt8Tops(core, device);
-        const auto outputTensor = request.get_output_tensor();
+        const auto outputTensor = requests.front().get_output_tensor();
         if (outputTensor.get_element_type() == ov::element::i8) {
             const auto* outputData = outputTensor.data<std::int8_t>();
             double sum = 0.0;
@@ -385,19 +535,29 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
 
 std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std::string>& devices,
                                                           const std::vector<std::uint64_t>& sizes,
-                                                          std::size_t iterations,
-                                                          std::size_t warmupIterations,
-                                                          bool npuTurbo) {
+                                                          const SyntheticPeakOptions& options) {
     if (sizes.empty()) {
         throw std::invalid_argument("Synthetic benchmark requires at least one matrix size");
     }
     for (const auto size : sizes) {
-        if (size < 64 || size > 8192) {
-            throw std::invalid_argument("Synthetic matrix size must be between 64 and 8192");
+        if (size < 1 || size > 8192) {
+            throw std::invalid_argument("Synthetic matrix size must be between 1 and 8192");
         }
     }
-    if (iterations == 0) {
+    if (options.iterations == 0) {
         throw std::invalid_argument("Synthetic benchmark iterations must be greater than zero");
+    }
+    if (options.layers == 0 || options.layers > 64) {
+        throw std::invalid_argument("Synthetic MatMul layer count must be between 1 and 64");
+    }
+    if (options.requests > 64) {
+        throw std::invalid_argument("Synthetic request count must be between 1 and 64, or auto");
+    }
+    if (options.performanceHint != "throughput" && options.performanceHint != "latency") {
+        throw std::invalid_argument("Synthetic performance hint must be throughput or latency");
+    }
+    if (options.npuTiles == 0 || options.npuTiles < -1) {
+        throw std::invalid_argument("NPU tile count must be positive, or -1 for automatic");
     }
     if (devices.empty()) {
         throw std::invalid_argument("Synthetic benchmark requires at least one device");
@@ -405,27 +565,54 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
     ov::Core core;
     std::vector<SyntheticPeakResult> results;
     results.reserve(devices.size() * sizes.size());
+    const auto failure = [&](const std::string& device, std::uint64_t size, const std::string& message) {
+        SyntheticPeakResult result;
+        result.device = device;
+        result.deviceName = coreProperty(core, device, "FULL_DEVICE_NAME");
+        result.optimalRequests = parseRequestCount(coreProperty(core, device, "OPTIMAL_NUMBER_OF_INFER_REQUESTS"));
+        result.size = size;
+        result.layers = options.layers;
+        result.error = message;
+        return result;
+    };
     for (const auto& device : devices) {
         for (const auto size : sizes) {
-            // Storage must outlive compilation and inference of this run.
-            SyntheticModelStorage plainStorage;
-            const auto plainModel = buildPlainInt8MatmulModel(size, plainStorage);
-            auto result = runSyntheticOnDevice(core, plainModel, device, "graph: dense i8 matmul",
-                                               size, iterations, warmupIterations, npuTurbo);
-            if (!result.success) {
-                // Fallback for plugins that reject plain i8 MatMul operands.
-                SyntheticModelStorage quantizedStorage;
-                const auto quantizedModel = buildQuantizedMatmulModel(size, quantizedStorage);
-                auto fallback = runSyntheticOnDevice(core, quantizedModel, device,
-                                                     "graph: FQ-annotated fallback (i8 operands rejected)",
-                                                     size, iterations, warmupIterations, npuTurbo);
-                if (fallback.success) {
-                    results.push_back(std::move(fallback));
-                    continue;
+            SyntheticPeakResult result;
+            try {
+                // The model and its constant storage are destroyed before a
+                // fallback graph is built, keeping peak host memory bounded.
+                {
+                    SyntheticModelStorage plainStorage;
+                    const auto plainModel = buildPlainInt8MatmulModel(size, options.layers, plainStorage);
+                    result = runSyntheticOnDevice(core, plainModel, device,
+                                                  options.layers == 1 ? "graph: dense i8 matmul"
+                                                                      : "graph: dense i8 matmul tower",
+                                                  size, true, options);
                 }
-                fallback.error = result.error + " | fallback also failed: " + fallback.error;
-                results.push_back(std::move(fallback));
-                continue;
+                if (!result.success) {
+                    // Fallback for plugins that reject plain i8 MatMul operands.
+                    SyntheticPeakResult fallback;
+                    try {
+                        SyntheticModelStorage quantizedStorage;
+                        const auto quantizedModel =
+                            buildQuantizedMatmulModel(size, options.layers, quantizedStorage);
+                        fallback = runSyntheticOnDevice(core, quantizedModel, device,
+                                                        options.layers == 1
+                                                            ? "graph: FQ-annotated fallback (i8 operands rejected)"
+                                                            : "graph: FQ-annotated matmul tower fallback",
+                                                        size, false, options);
+                    } catch (const std::exception& error) {
+                        fallback = failure(device, size, error.what());
+                    }
+                    if (fallback.success) {
+                        result = std::move(fallback);
+                    } else {
+                        fallback.error = result.error + " | fallback also failed: " + fallback.error;
+                        result = std::move(fallback);
+                    }
+                }
+            } catch (const std::exception& error) {
+                result = failure(device, size, error.what());
             }
             results.push_back(std::move(result));
         }

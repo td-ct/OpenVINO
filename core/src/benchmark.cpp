@@ -204,6 +204,17 @@ double computeAchievedTops(double flopsPerInference, double throughputFps) {
     return flopsPerInference * throughputFps / 1e12;
 }
 
+double computeSyntheticFlops(std::uint64_t size, std::size_t layers) {
+    if (size == 0) {
+        throw std::invalid_argument("Synthetic matrix size must be greater than zero");
+    }
+    if (layers == 0) {
+        throw std::invalid_argument("Synthetic MatMul layer count must be greater than zero");
+    }
+    const double n = static_cast<double>(size);
+    return 2.0 * n * n * n * static_cast<double>(layers);
+}
+
 LatencyStats calculateLatencyStats(std::vector<double> samples) {
     if (samples.empty()) {
         return {};

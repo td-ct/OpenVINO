@@ -114,7 +114,12 @@ struct Settings {
     std::uint64_t syntheticSize = 4096;
     std::string syntheticDevice = "all";
     bool syntheticSweep = true;
+    bool syntheticFullSweep = false;
     bool syntheticTurbo = true;
+    std::size_t syntheticLayers = 1;
+    std::size_t syntheticRequests = 1;  // 0 = automatic optimal request count
+    std::string syntheticPerformanceHint = "throughput";
+    std::int64_t syntheticTiles = -1;  // -1 = NPU plugin default
     std::string powerScheme;
     bool boostPower = false;
     bool background = false;
@@ -179,9 +184,9 @@ public:
             downloadModels(settings_.modelSelection);
         } else if (settings_.command == "install") {
             installDependency(settings_.dependencyId);
-        } else if (settings_.command == "benchmark") {
+        } else if (settings_.command == "image-benchmark") {
             runBenchmark();
-        } else if (settings_.command == "synthetic") {
+        } else if (settings_.command == "synthetic-benchmark") {
             runSynthetic();
         } else if (settings_.command == "power-scheme") {
             changePowerScheme();
@@ -220,8 +225,8 @@ private:
             else if (argument == "--check") setCommand("check");
             else if (argument == "--download-runtime") setCommand("download-runtime");
             else if (argument == "--download-models") setCommand("download-models");
-            else if (argument == "--benchmark") setCommand("benchmark");
-            else if (argument == "--synthetic") setCommand("synthetic");
+            else if (argument == "--benchmark" || argument == "--image-benchmark") setCommand("image-benchmark");
+            else if (argument == "--synthetic" || argument == "--synthetic-benchmark") setCommand("synthetic-benchmark");
             else if (argument == "--power-scheme") {
                 setCommand("power-scheme");
                 settings_.powerScheme = requireValue(arguments, i);
@@ -244,8 +249,38 @@ private:
             else if (argument == "--size") {
                 settings_.syntheticSize = parseSize(requireValue(arguments, i));
                 settings_.syntheticSweep = false;
+                settings_.syntheticFullSweep = false;
             }
-            else if (argument == "--sweep") settings_.syntheticSweep = true;
+            else if (argument == "--sweep") {
+                settings_.syntheticSweep = true;
+                settings_.syntheticFullSweep = false;
+            }
+            else if (argument == "--full-sweep") {
+                settings_.syntheticSweep = true;
+                settings_.syntheticFullSweep = true;
+            }
+            else if (argument == "--layers") settings_.syntheticLayers = parseSize(requireValue(arguments, i));
+            else if (argument == "--requests") {
+                const std::string value = requireValue(arguments, i);
+                if (value == "auto") settings_.syntheticRequests = 0;
+                else settings_.syntheticRequests = parseSize(value);
+            }
+            else if (argument == "--hint") {
+                const std::string value = requireValue(arguments, i);
+                if (value != "throughput" && value != "latency") {
+                    throw std::invalid_argument("Invalid performance hint (expected throughput|latency): " + value);
+                }
+                settings_.syntheticPerformanceHint = value;
+            }
+            else if (argument == "--tiles") {
+                const std::string value = requireValue(arguments, i);
+                std::size_t consumed = 0;
+                const auto parsed = std::stoll(value, &consumed);
+                if (consumed != value.size() || parsed <= 0) {
+                    throw std::invalid_argument("Invalid NPU tile count: " + value);
+                }
+                settings_.syntheticTiles = parsed;
+            }
             else if (argument == "--boost-power") settings_.boostPower = true;
             else if (argument == "--turbo") {
                 const std::string value = requireValue(arguments, i);
@@ -686,38 +721,65 @@ private:
             throw std::runtime_error("No OpenVINO devices available");
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
-        // Size ladder with a non-aligned reference (1000) to expose edge losses
-        // against the aligned neighbour 1024.
-        const std::vector<std::uint64_t> sweepSizes{512, 1000, 1024, 2048, 4096};
+        // The standard ladder retains the original behavior. The full ladder
+        // adds small decode-sized NPU runs and the wider CPU/GPU size range;
+        // 1000 remains a non-aligned reference next to 1024.
+        const std::vector<std::uint64_t> standardSweep{512, 1000, 1024, 2048, 4096};
+        const std::vector<std::uint64_t> fullSweep{
+            1, 16, 64, 128, 256, 512, 768, 1000, 1024, 1536, 2048, 3072, 4096};
+        const auto& sweepSizes = settings_.syntheticFullSweep ? fullSweep : standardSweep;
         const std::vector<std::uint64_t> sizes = settings_.syntheticSweep
             ? sweepSizes
             : std::vector<std::uint64_t>{settings_.syntheticSize};
+        win::SyntheticPeakOptions options;
+        options.iterations = settings_.iterations;
+        options.warmupIterations = settings_.warmupIterations;
+        options.layers = settings_.syntheticLayers;
+        options.requests = settings_.syntheticRequests;
+        options.npuTurbo = settings_.syntheticTurbo;
+        options.performanceHint = settings_.syntheticPerformanceHint;
+        options.npuTiles = settings_.syntheticTiles;
         std::cout << std::fixed << std::setprecision(2);
         if (settings_.syntheticSweep) {
-            std::cout << "Synthetic dense INT8 matmul sweep | sizes: ";
+            std::cout << "Synthetic dense INT8 MatMul tower sweep | ladder: "
+                      << (settings_.syntheticFullSweep ? "full" : "standard") << " | sizes: ";
             for (std::size_t i = 0; i < sizes.size(); ++i) {
                 std::cout << (i == 0 ? "" : ", ") << sizes[i];
             }
             std::cout << " (1000 = non-aligned reference)";
         } else {
-            const double size = static_cast<double>(settings_.syntheticSize);
-            std::cout << "Synthetic dense INT8 matmul: M=N=K=" << settings_.syntheticSize << " ("
-                      << 2.0 * size * size * size / 1e9 << " GFLOP per inference)";
+            std::cout << "Synthetic dense INT8 MatMul tower: M=N=K=" << settings_.syntheticSize
+                      << " (" << computeSyntheticFlops(settings_.syntheticSize, settings_.syntheticLayers) / 1e9
+                      << " GFLOP per inference)";
         }
         std::cout << " | iterations: " << settings_.iterations
                   << " | warmup: " << settings_.warmupIterations
-                  << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off") << '\n';
-        const auto results = win::runSyntheticInt8PeakTest(devices, sizes,
-                                                           settings_.iterations, settings_.warmupIterations,
-                                                           settings_.syntheticTurbo);
+                  << " | layers: " << settings_.syntheticLayers
+                  << " | requests: ";
+        if (settings_.syntheticRequests == 0) std::cout << "auto";
+        else std::cout << settings_.syntheticRequests;
+        std::cout << " | hint: " << settings_.syntheticPerformanceHint
+                  << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off");
+        if (settings_.syntheticTiles >= 0) {
+            std::cout << " | NPU tiles: " << settings_.syntheticTiles;
+        }
+        std::cout << '\n';
+        if (devices.size() > 1) {
+            std::cout << "Devices run sequentially in this process; use separate --device runs for isolated measurements.\n";
+        }
+        const auto results = win::runSyntheticInt8PeakTest(devices, sizes, options);
         std::string currentDevice;
         const win::SyntheticPeakResult* best = nullptr;
         const auto flushBest = [&]() {
             if (best != nullptr) {
-                std::cout << "     BEST size " << best->size << ": " << best->achievedTops << " TOPS";
-                if (best->peakInt8Tops > 0.0) {
+                std::cout << "     BEST size " << best->size << " | layers " << best->layers
+                          << " | requests " << best->requests << ": " << best->achievedTops << " TOPS";
+                if (best->peakInt8Tops > 0.0 && best->plainInt8Graph) {
                     std::cout << " (" << best->achievedTops / best->peakInt8Tops * 100.0
                               << "% of peak INT8 " << best->peakInt8Tops << " TOPS)";
+                } else if (best->peakInt8Tops > 0.0) {
+                    std::cout << " | peak INT8 " << best->peakInt8Tops
+                              << " TOPS (reference only; FQ fallback not proven INT8)";
                 }
                 std::cout << " | " << best->executionNote << '\n';
                 best = nullptr;
@@ -727,18 +789,34 @@ private:
             if (result.device != currentDevice) {
                 flushBest();
                 currentDevice = result.device;
-                std::cout << currentDevice << '\n';
+                std::cout << currentDevice;
+                if (!result.deviceName.empty()) {
+                    std::cout << " | " << result.deviceName;
+                }
+                if (result.optimalRequests > 0) {
+                    std::cout << " | optimal requests: " << result.optimalRequests;
+                }
+                std::cout << '\n';
             }
             if (!result.success) {
-                std::cout << "     FAIL size " << result.size << ": " << result.error << '\n';
+                std::cout << "     FAIL size " << result.size << " | layers " << result.layers
+                          << ": " << result.error << '\n';
                 continue;
             }
-            std::cout << "     size " << result.size << " | compile " << result.compileMs << " ms | mean "
-                      << result.meanMs << " ms | " << result.throughputFps << " FPS | "
-                      << result.achievedTops << " TOPS";
-            if (result.peakInt8Tops > 0.0) {
+            std::cout << "     size " << result.size << " | layers " << result.layers
+                      << " | requests " << result.requests;
+            if (result.optimalRequests > 0) {
+                std::cout << " (optimal " << result.optimalRequests << ")";
+            }
+            std::cout << " | compile " << result.compileMs << " ms | mean " << result.meanMs
+                      << " ms | round-median " << result.medianMs << " ms | round-p95 " << result.p95Ms << " ms | "
+                      << result.throughputFps << " FPS | " << result.achievedTops << " TOPS";
+            if (result.peakInt8Tops > 0.0 && result.plainInt8Graph) {
                 std::cout << " | peak INT8 " << result.peakInt8Tops << " TOPS ("
                           << result.achievedTops / result.peakInt8Tops * 100.0 << "%)";
+            } else if (result.peakInt8Tops > 0.0) {
+                std::cout << " | peak INT8 " << result.peakInt8Tops
+                          << " TOPS (reference only; FQ fallback not proven INT8)";
             }
             if (result.checksum != 0.0) {
                 std::cout << " | checksum " << result.checksum;
@@ -767,11 +845,13 @@ private:
                          "[6] Set iterations and warmup\n"
                          "[7] Install dependency or open driver page\n"
                          "[8] Toggle NPU background mode and delay\n"
-                         "[9] Synthetic INT8 peak test (Sweep oder Einzelgröße)\n"
+                         "[9] Synthetic sweep/size/turbo options\n"
+                         "[L] Synthetic tower/request options (layers/requests/hint/tiles)\n"
                          "[P] Show/switch power scheme\n"
                          "[T] Toggle power boost for runs (currently "
                          << (settings_.boostPower ? "on" : "off") << ")\n"
-                         "[B] Start benchmark\n"
+                         "[B] Start image benchmark\n"
+                         "[S] Start synthetic benchmark\n"
                          "[U] Open Windows Update\n"
                          "[Q] Quit\n"
                          "> " << std::flush;
@@ -824,19 +904,25 @@ private:
                     }
                     std::cout << "NPU background mode: " << (settings_.background ? "on" : "off") << '\n';
                 } else if (command == "9") {
-                    std::cout << "[S] Sweep (Größenleiter, Standard) oder [E] Einzelgröße [S]: " << std::flush;
+                    std::cout << "[S] Standard-Sweep, [F] Full-Sweep (Protokoll) oder [E] Einzelgröße [S]: "
+                              << std::flush;
                     std::string choice;
                     std::getline(std::cin, choice);
                     if (choice == "e" || choice == "E") {
                         settings_.syntheticSweep = false;
+                        settings_.syntheticFullSweep = false;
                         std::cout << "Matrix size M=N=K [" << settings_.syntheticSize << "]: " << std::flush;
                         std::string value;
                         std::getline(std::cin, value);
                         if (!value.empty()) {
                             settings_.syntheticSize = parseSize(value);
                         }
+                    } else if (choice == "f" || choice == "F") {
+                        settings_.syntheticSweep = true;
+                        settings_.syntheticFullSweep = true;
                     } else {
                         settings_.syntheticSweep = true;
+                        settings_.syntheticFullSweep = false;
                     }
                     std::cout << "NPU turbo [" << (settings_.syntheticTurbo ? "on" : "off")
                               << "], new value (on/off, Enter = keep): " << std::flush;
@@ -844,7 +930,48 @@ private:
                     std::getline(std::cin, turboValue);
                     if (turboValue == "on") settings_.syntheticTurbo = true;
                     else if (turboValue == "off") settings_.syntheticTurbo = false;
-                    runSynthetic();
+                    std::cout << "Synthetic sweep options updated; press S to run\n";
+                } else if (command == "l" || command == "L") {
+                    std::string value;
+                    std::cout << "MatMul layers [" << settings_.syntheticLayers << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (!value.empty()) settings_.syntheticLayers = parseSize(value);
+                    std::cout << "Requests (number or auto) [";
+                    if (settings_.syntheticRequests == 0) std::cout << "auto";
+                    else std::cout << settings_.syntheticRequests;
+                    std::cout << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (!value.empty()) {
+                        if (value == "auto") settings_.syntheticRequests = 0;
+                        else settings_.syntheticRequests = parseSize(value);
+                    }
+                    std::cout << "Performance hint (throughput/latency) ["
+                              << settings_.syntheticPerformanceHint << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (!value.empty()) {
+                        if (value != "throughput" && value != "latency") {
+                            throw std::invalid_argument("Invalid performance hint (expected throughput|latency): " + value);
+                        }
+                        settings_.syntheticPerformanceHint = value;
+                    }
+                    std::cout << "NPU tiles (positive number or auto) [";
+                    if (settings_.syntheticTiles < 0) std::cout << "auto";
+                    else std::cout << settings_.syntheticTiles;
+                    std::cout << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (!value.empty()) {
+                        if (value == "auto") {
+                            settings_.syntheticTiles = -1;
+                        } else {
+                            std::size_t consumed = 0;
+                            const auto parsed = std::stoll(value, &consumed);
+                            if (consumed != value.size() || parsed <= 0) {
+                                throw std::invalid_argument("Invalid NPU tile count: " + value);
+                            }
+                            settings_.syntheticTiles = parsed;
+                        }
+                    }
+                    std::cout << "Synthetic options updated\n";
                 } else if (command == "p" || command == "P") {
                     std::cout << "Active power scheme: " << win::activePowerScheme() << '\n';
                     std::cout << "Target: [H] High performance, [B] Balanced, [S] Power saver,"
@@ -864,6 +991,7 @@ private:
                     std::cout << "Power boost for benchmark runs: "
                               << (settings_.boostPower ? "on" : "off") << '\n';
                 } else if (command == "b" || command == "B") runBenchmark();
+                else if (command == "s" || command == "S") runSynthetic();
                 else if (command == "u" || command == "U") win::openWindowsUpdate();
                 else if (command == "q" || command == "Q") return 0;
                 else std::cout << "Unknown menu command\n";
@@ -879,12 +1007,18 @@ private:
                      "  --download-runtime\n"
                      "  --download-models [--model all|simple|medium|heavy|id]\n"
                      "  --install <dependency-id>\n"
-                     "  --benchmark [--model all] [--matrix recommended|all|single|hetero|parallel]\n"
+                     "Image benchmark (menu B):\n"
+                     "  --image-benchmark (alias: --benchmark)\n"
+                     "              [--model all] [--matrix recommended|all|single|hetero|parallel]\n"
                      "              [--image path] [--iterations 20] [--warmup 3]\n"
                      "              [--flops <gflops>] [--background] [--background-delay-ms 10]\n"
                      "              [--output prefix] [--boost-power]\n"
-                     "  --synthetic [--sweep] [--size 4096] [--device all|CPU|GPU|NPU]\n"
+                     "Synthetic benchmark (menu S):\n"
+                     "  --synthetic-benchmark (alias: --synthetic)\n"
+                     "              [--sweep|--full-sweep] [--size 4096] [--device all|CPU|GPU|NPU]\n"
                      "              [--iterations 20] [--warmup 3] [--turbo on|off] [--boost-power]\n"
+                     "              [--layers 1] [--requests 1|auto] [--hint throughput|latency]\n"
+                     "              [--tiles N]\n"
                      "  --power-scheme <high-performance|balanced|power-saver>\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
@@ -892,11 +1026,21 @@ private:
                      "                 matching Debug/Release directories are registered)\n"
                      "--flops overrides the per-model GFLOPs from config/models.json and adds\n"
                      "achieved TOPS (GFLOPs x FPS / 1000) to each benchmark result.\n"
-                     "--synthetic runs a dense INT8 matmul per device and compares\n"
-                     "the achieved TOPS with the INT8 peak the device reports (DEVICE_GOPS).\n"
-                     "Default is a size sweep (512, 1000, 1024, 2048, 4096; 1000 is a\n"
-                     "non-aligned reference) with a BEST line per device; --size N runs\n"
-                     "a single matrix size, --sweep forces the ladder explicitly.\n"
+                     "--synthetic-benchmark runs a dense INT8 MatMul tower per device and reports\n"
+                     "achieved TOPS next to the device peak (DEVICE_GOPS). FQ fallback\n"
+                     "peaks are reference only, not proof of native INT8 execution.\n"
+                     "FLOPs per inference = 2*M*N*K*layers; native towers use M=N=K.\n"
+                     "The default sweep is 512, 1000, 1024, 2048, 4096\n"
+                     "(1000 = non-aligned reference);\n"
+                     "--full-sweep adds 1, 16, 64, 128, 256, 768, 1536 and 3072.\n"
+                     "--size N runs one size, --sweep selects the standard ladder.\n"
+                     "--layers N chains N static MatMuls (1..64, default 1).\n"
+                     "--requests N|auto runs N asynchronous requests; auto queries\n"
+                     "OPTIMAL_NUMBER_OF_INFER_REQUESTS (default 1). --hint selects\n"
+                     "throughput or latency; --tiles N sets NPU_TILES only on NPU.\n"
+                     "Mean is wall time per completed inference; round-median/round-p95\n"
+                     "are per-round times normalized by request count. Use at least 20\n"
+                     "iterations and warmup to distinguish a plateau from a burst.\n"
                      "--turbo on|off sets the NPU turbo property for synthetic compiles\n"
                      "(default on; only applied to NPU, with automatic retry without it).\n"
                      "--power-scheme switches the Windows power scheme system-wide\n"
@@ -906,7 +1050,8 @@ private:
                      "a benchmark/synthetic run and restores the previous scheme afterwards\n"
                      "(GUID-exact, also on error and via Ctrl+C handler). System-wide\n"
                      "during the run: all other apps get the high-performance scheme too.\n"
-                     "Without a command the interactive menu starts. B starts the benchmark.\n";
+                     "Without a command the interactive menu starts. B starts the image benchmark;\n"
+                     "S starts the synthetic benchmark. Menu 9 and L only change synthetic options.\n";
     }
 };
 
