@@ -18,6 +18,9 @@ Ergebnis: **13/13 Tests bestanden** in Debug, Release sowie einem weiteren Lauf 
 - Linux-Archiv 2026.3.1 heruntergeladen und gegen den Intel-SHA-256-Wert verifiziert
 - `openvino_engine.cpp` mit GNU C++ im Syntax-only-Modus gegen die echten Windows-2026.3.1-Header geprüft
 - dabei den NPU-Property-Include und die `ov::Version`-Serialisierung an die tatsächliche API angepasst
+- Dateiliste und importierte CMake-Ziele des Windows-Archivs geprüft: Release verwendet `openvino.dll`/`openvino.lib`, Debug `openvinod.dll`/`openvinod.lib`; Delay Load und Runtime-Loader wurden entsprechend konfigurationsabhängig gemacht
+- Runtime-Loader mit Windows-API-Stub in beiden Konfigurationen ausgeführt: Release wählte nachweislich `openvino.dll`, Debug `openvinod.dll`
+- TBB-Archivpfad `runtime/3rdparty/tbb/bin` geprüft: Release und Debug liegen dort mit unterschiedlichen Dateinamen wie `tbb12.dll`/`tbb12_debug.dll` nebeneinander
 
 ### Echter CPU-Smoke-Test
 

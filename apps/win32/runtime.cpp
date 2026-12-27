@@ -12,6 +12,14 @@ std::vector<DWORD> directoryCookies;
 HMODULE runtimeModule = nullptr;
 std::filesystem::path loadedRoot;
 
+std::string runtimeDllName() {
+#ifdef _DEBUG
+    return "openvinod.dll";
+#else
+    return "openvino.dll";
+#endif
+}
+
 }
 
 void configureOpenVinoRuntime(const std::filesystem::path& runtimeRoot) {
@@ -27,6 +35,7 @@ void configureOpenVinoRuntime(const std::filesystem::path& runtimeRoot) {
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS)) {
         throw std::runtime_error("SetDefaultDllDirectories failed");
     }
+    const std::string dllName = runtimeDllName();
     std::filesystem::path openVinoDll;
     const auto addDirectory = [](const std::filesystem::path& directory) {
         const DWORD cookie = AddDllDirectory(directory.wstring().c_str());
@@ -39,18 +48,18 @@ void configureOpenVinoRuntime(const std::filesystem::path& runtimeRoot) {
     for (const auto& entry : std::filesystem::recursive_directory_iterator(runtimeRoot)) {
         if (entry.is_directory()) {
             addDirectory(entry.path());
-        } else if (entry.path().filename() == "openvino.dll") {
+        } else if (entry.path().filename() == dllName) {
             openVinoDll = entry.path();
         }
     }
     if (openVinoDll.empty()) {
-        throw std::runtime_error("openvino.dll was not found below " + runtimeRoot.string());
+        throw std::runtime_error(dllName + " was not found below " + runtimeRoot.string());
     }
     runtimeModule = LoadLibraryExW(openVinoDll.wstring().c_str(), nullptr,
                                    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                                    LOAD_LIBRARY_SEARCH_USER_DIRS);
     if (!runtimeModule) {
-        throw std::runtime_error("LoadLibraryEx(openvino.dll) failed with error " + std::to_string(GetLastError()));
+        throw std::runtime_error("LoadLibraryEx(" + dllName + ") failed with error " + std::to_string(GetLastError()));
     }
     loadedRoot = runtimeRoot;
 }

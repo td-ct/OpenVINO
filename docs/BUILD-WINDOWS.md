@@ -27,9 +27,41 @@ Pfad und Generator an die eigene Installation anpassen:
 ```bat
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DOpenVINO_DIR=C:\openvino\runtime\cmake -DOVWB_WITH_OPENVINO=ON
 cmake --build build --config Release --parallel
+cmake --build build --config Debug --parallel
 ```
 
-Die Executable liegt anschließend typischerweise unter `build/Release/OpenVINOWorkbench.exe`. CMake kopiert `config` und `assets` neben die Executable. MSVC verwendet `/DELAYLOAD:openvino.dll`, damit die App ihr Runtime-Verzeichnis vor dem ersten OpenVINO-Aufruf registrieren kann.
+Die Anwendungsdateien liegen anschließend unter `build/Release/OpenVINOWorkbench.exe` und `build/Debug/OpenVINOWorkbench.exe`. CMake kopiert `config` und `assets` in beide Ausgabeverzeichnisse.
+
+## Release und Debug
+
+Das gepinnte OpenVINO-2026.3.1-Archiv verwendet diese Namen:
+
+| Komponente | Release | Debug |
+|---|---|---|
+| Runtime-DLL | `openvino.dll` | `openvinod.dll` |
+| Importbibliothek | `openvino.lib` | `openvinod.lib` |
+| DLL-Verzeichnis | `runtime/bin/intel64/Release` | `runtime/bin/intel64/Debug` |
+| Importbibliotheken | `runtime/lib/intel64/Release` | `runtime/lib/intel64/Debug` |
+
+Viele Plugin- und Frontend-DLLs tragen in Debug ebenfalls ein abschließendes `d`, beispielsweise `openvino_onnx_frontendd.dll`. Das gilt jedoch nicht ausnahmslos für jede Datei; einzelne NPU-Komponenten behalten in beiden Konfigurationen denselben Namen.
+
+CMake setzt den Delay Load deshalb konfigurationsabhängig auf `/DELAYLOAD:openvino.dll` beziehungsweise `/DELAYLOAD:openvinod.dll`. Der Runtime-Loader sucht mit `_DEBUG` entsprechend nach `openvinod.dll`, anderenfalls nach `openvino.dll`.
+
+Für Visual Studio ist eine konfigurationsabhängige Debugging-Umgebung vorzuziehen. Unter **Projekt → Eigenschaften → Debugging → Environment** gelten beispielsweise mit `<OV>` als OpenVINO-Root und `<TBB>` als vorhandenem TBB-Verzeichnis:
+
+```text
+Release:
+PATH=<OV>\runtime\bin\intel64\Release;<TBB>;%PATH%
+OPENVINO_LIB_PATHS=<OV>\runtime\bin\intel64\Release;<TBB>
+
+Debug:
+PATH=<OV>\runtime\bin\intel64\Debug;<TBB>;%PATH%
+OPENVINO_LIB_PATHS=<OV>\runtime\bin\intel64\Debug;<TBB>
+```
+
+Dadurch steht bei jedem Start aus Visual Studio das passende Verzeichnis vor einem gegebenenfalls machinesweit eingetragenen anderen OpenVINO-Verzeichnis. Die Umgebung gilt nur für Starts aus Visual Studio, nicht für einen späteren Doppelklick auf die EXE.
+
+Der bestätigte TBB-Ordner `runtime/3rdparty/tbb/bin` kann dagegen für beide Konfigurationen gemeinsam verwendet werden: Dort liegen beispielsweise `tbb12.dll` und `tbb12_debug.dll` beziehungsweise `tbbmalloc.dll` und `tbbmalloc_debug.dll` mit unterschiedlichen Dateinamen nebeneinander.
 
 ## Nur Kern und Tests bauen
 

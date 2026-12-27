@@ -67,7 +67,10 @@ if(WIN32 AND OVWB_WITH_OPENVINO)
 
     if(MSVC)
         target_compile_options(OpenVINOWorkbench PRIVATE /W4 /permissive- /EHsc)
-        target_link_options(OpenVINOWorkbench PRIVATE /DELAYLOAD:openvino.dll)
+        target_link_options(OpenVINOWorkbench PRIVATE
+            "$<$<CONFIG:Debug>:/DELAYLOAD:openvinod.dll>"
+            "$<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:openvino.dll>"
+        )
         target_link_libraries(OpenVINOWorkbench PRIVATE delayimp)
     endif()
 
