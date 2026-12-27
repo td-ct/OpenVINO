@@ -44,6 +44,7 @@ if(WIN32 AND OVWB_WITH_OPENVINO)
         apps/win32/hardware.cpp
         apps/win32/main.cpp
         apps/win32/openvino_engine.cpp
+        apps/win32/power.cpp
         apps/win32/process.cpp
         apps/win32/runtime.cpp
         apps/win32/security.cpp
@@ -56,6 +57,7 @@ if(WIN32 AND OVWB_WITH_OPENVINO)
     target_link_libraries(OpenVINOWorkbench PRIVATE
         ovwb_core
         openvino::runtime
+        powrprof
         winhttp
         wintrust
         crypt32

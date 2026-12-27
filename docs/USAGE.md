@@ -14,7 +14,8 @@ Ohne Argumente startet die native Konsole ein Menü:
 | `6` | Iterationen und Warmup setzen |
 | `7` | Dependency installieren oder offizielle Treiberseite öffnen |
 | `8` | NPU-Hintergrundmodus und Pause zwischen Inferenzen einstellen |
-| `9` | Synthetischer INT8-Peak-Test: Größen-Sweep (Standard) oder Einzelgröße |
+| `9` | Synthetischer INT8-Peak-Test: Größen-Sweep (Standard) oder Einzelgröße, danach NPU-Turbo on/off |
+| `P` | Energieschema anzeigen und systemweit wechseln (mit Bestätigung) |
 | `B` | Benchmark mit den aktuellen Einstellungen starten |
 | `U` | Windows Update öffnen |
 | `Q` | Beenden |
@@ -29,7 +30,8 @@ Eigene Bilder bleiben lokal. Die App lädt sie nicht auf einen Server hoch.
 --download-models [--model all|simple|medium|heavy|id]
 --install <dependency-id>
 --benchmark [Optionen]
---synthetic [--sweep] [--size 4096] [--device all|CPU|GPU|NPU] [--iterations 20] [--warmup 3]
+--synthetic [--sweep] [--size 4096] [--device all|CPU|GPU|NPU] [--iterations 20] [--warmup 3] [--turbo on|off]
+--power-scheme <high-performance|balanced|power-saver>
 --open-update
 --help
 ```
@@ -50,10 +52,11 @@ Allgemeine Optionen:
 --flops <gflops>
 --size <matrixgroesse>
 --sweep
+--turbo <on|off>
 --device <all|CPU|GPU|NPU>
 ```
 
-`--flops` überschreibt die GFLOPs-Angabe aus `config/models.json` und ergänzt erreichte TOPS (GFLOPs × FPS / 1000) in jeder Benchmark-Zeile sowie als Spalte `achievedTops` in CSV/JSON. `--synthetic` startet den synthetischen Peak-Test (siehe [Benchmark-Methodik](BENCHMARKING.md)): Standard ist ein Größen-Sweep (512, 1000, 1024, 2048, 4096; 1000 dient als nicht-aligned Referenz) mit BEST-Zeile pro Gerät, `--size N` misst stattdessen eine einzelne Matrixgröße, `--sweep` erzwingt die Leiter explizit. `--device` beschränkt den Lauf auf ein Gerät.
+`--flops` überschreibt die GFLOPs-Angabe aus `config/models.json` und ergänzt erreichte TOPS (GFLOPs × FPS / 1000) in jeder Benchmark-Zeile sowie als Spalte `achievedTops` in CSV/JSON. `--synthetic` startet den synthetischen Peak-Test (siehe [Benchmark-Methodik](BENCHMARKING.md)): Standard ist ein Größen-Sweep (512, 1000, 1024, 2048, 4096; 1000 dient als nicht-aligned Referenz) mit BEST-Zeile pro Gerät, `--size N` misst stattdessen eine einzelne Matrixgröße, `--sweep` erzwingt die Leiter explizit. `--device` beschränkt den Lauf auf ein Gerät. `--turbo on|off` schaltet die NPU-Turbo-Property für die synthetischen Kompilate (Standard: on, nur auf die NPU angewandt, mit automatischem Retry ohne den Schlüssel bei Ablehnung). `--power-scheme` zeigt das aktive Windows-Energieschema und wechselt es nach Bestätigung systemweit; der Systemcheck (`--check`, Menü `1`) zeigt das Schema mit Warnung, wenn es nicht „High performance" ist.
 
 ## Dependency-IDs
 

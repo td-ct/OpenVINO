@@ -49,6 +49,10 @@ struct HardwareInfo {
 HardwareInfo queryHardwareInfo();
 std::vector<std::string> openVinoDeviceDetails(const std::string& device);
 
+// Windows power scheme (system-wide setting, changed only on explicit request).
+std::string activePowerScheme();
+bool setActivePowerScheme(const std::string& scheme);  // "high-performance" | "balanced" | "power-saver"
+
 struct SyntheticPeakResult {
     std::string device;
     std::uint64_t size = 0;      // matrix dimension M=N=K of this run
@@ -69,7 +73,8 @@ struct SyntheticPeakResult {
 std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std::string>& devices,
                                                           const std::vector<std::uint64_t>& sizes,
                                                           std::size_t iterations,
-                                                          std::size_t warmupIterations);
+                                                          std::size_t warmupIterations,
+                                                          bool npuTurbo);
 
 class WinHttpDownloader final : public IDownloader {
 public:

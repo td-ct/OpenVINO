@@ -72,3 +72,13 @@ Verifiziert auf Core Ultra 7 355 mit OpenVINO 2026.3.1:
 - CPU und GPU liefern bei reinen i8-Operanden bit-identische Checksummen, rechnen also nachweislich integer (echtes INT8).
 - Die NPU akzeptiert nur den FQ-Graphen. Vergleichsmessungen mit `INFERENCE_PRECISION_HINT` f16 gegen i8 ergaben identische Checksummen und Laufzeiten: Die NPU führt diesen Graphen in FP16 aus, der i8-Hint wird nicht honoriert. Der NPU-Wert bildet daher den FP16-Pfad ab, nicht den INT8-Peak.
 - Ohne Effekt auf die NPU-Ausführung blieben: FQ in Quantized- und Real-Domain, 255/256 Levels, per-Tensor- und per-Channel-Gewichtsquantisierung, 4D-Aktivierung (1x1-Conv-Mapping) und der i8-Inference-Precision-Hint. Ein echter INT8-Pfad auf der NPU erfordert vermutlich ein NNCF-quantisiertes Referenzmodell und ist offen.
+
+## Leistungszustand (NPU-Turbo und Energieschema)
+
+Maximale TOPS setzen voraus, dass die Hardware auch im passenden Leistungszustand läuft. Die Hebel sind je Gerätegruppe unterschiedlich:
+
+- **NPU — über OpenVINO steuerbar:** Property `ov::intel_npu::turbo` (`NPU_TURBO`). Der synthetische Test setzt sie standardmäßig auf **on** (`--turbo off` deaktiviert). Die Property wird ausschließlich bei NPU-Kompilaten gesetzt — CPU/GPU-Plugins würden unbekannte Schlüssel ablehnen — und bei Ablehnung durch den Treiber automatisch ohne den Schlüssel wiederholt, sodass die Größenleiter auf allen drei Geräten in beiden Turbo-Zuständen durchläuft. Gemessen auf Core Ultra 7 355 bei 4096: Turbo an 6,80 TOPS, aus 5,67 TOPS (Einzelmessungen, Schwankung beachten). Der NPU-Hintergrundmodus (Menü `8`) setzt Turbo weiterhin gezielt auf **off**.
+- **Windows-Energieschema — systemweit, nicht über OpenVINO:** Der Systemcheck zeigt das aktive Schema mit Warnung, wenn es nicht „High performance" ist. Gewechselt wird mit Bestätigung über `--power-scheme high-performance|balanced|power-saver` oder Menü `P` (Windows-API `PowerSetActiveScheme`). CPU-Takt/Boost und GPU-Takte folgen diesem Schema; eine direkte Taktsteuerung von CPU oder GPU existiert weder in OpenVINO noch als saubere Windows-API.
+- **GPU-Pro-App-Präferenz:** „Hohe Leistung" für die Exe ist zusätzlich in Windows unter Einstellungen → System → Anzeige → Grafik manuell einstellbar (Registry-basiert, kein unterstützter Toggle).
+
+**Empfehlung für Maximalmessungen:** Netzteil anschließen, Energieschema „High performance" (`--power-scheme high-performance`), NPU-Turbo an (Standard), mehr Iterationen (`--iterations 50`) und Wiederholungsläufe.

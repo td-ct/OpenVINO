@@ -292,7 +292,8 @@ double devicePeakInt8Tops(ov::Core& core, const std::string& device) {
 SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<ov::Model>& model,
                                          const std::string& device, const std::string& graphNote,
                                          std::uint64_t size,
-                                         std::size_t iterations, std::size_t warmupIterations) {
+                                         std::size_t iterations, std::size_t warmupIterations,
+                                         bool npuTurbo) {
     SyntheticPeakResult result;
     result.device = device;
     result.size = size;
@@ -300,8 +301,29 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
     try {
         ov::AnyMap configuration;
         configuration.emplace(ov::hint::performance_mode.name(), ov::hint::PerformanceMode::THROUGHPUT);
+        if (device == "NPU") {
+            // NPU-only property: other plugins reject unknown config keys at
+            // compile time, so CPU/GPU never see it.
+            configuration.emplace(ov::intel_npu::turbo.name(), npuTurbo);
+        }
+        // Compile with a retry that drops the turbo key: some drivers reject
+        // it, and the size ladder must keep working on every device in both
+        // turbo states.
         const auto compileStart = std::chrono::steady_clock::now();
-        auto compiled = core.compile_model(model, device, configuration);
+        auto compiled = [&]() -> ov::CompiledModel {
+            try {
+                return core.compile_model(model, device, configuration);
+            } catch (const std::exception&) {
+                if (device != "NPU") {
+                    throw;
+                }
+                ov::AnyMap fallbackConfiguration;
+                fallbackConfiguration.emplace(ov::hint::performance_mode.name(),
+                                              ov::hint::PerformanceMode::THROUGHPUT);
+                result.executionNote += " | turbo key rejected, ran without";
+                return core.compile_model(model, device, fallbackConfiguration);
+            }
+        }();
         result.compileMs = elapsedMs(compileStart, std::chrono::steady_clock::now());
         auto request = compiled.create_infer_request();
         auto inputTensor = request.get_input_tensor();
@@ -364,7 +386,8 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
 std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std::string>& devices,
                                                           const std::vector<std::uint64_t>& sizes,
                                                           std::size_t iterations,
-                                                          std::size_t warmupIterations) {
+                                                          std::size_t warmupIterations,
+                                                          bool npuTurbo) {
     if (sizes.empty()) {
         throw std::invalid_argument("Synthetic benchmark requires at least one matrix size");
     }
@@ -388,14 +411,14 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
             SyntheticModelStorage plainStorage;
             const auto plainModel = buildPlainInt8MatmulModel(size, plainStorage);
             auto result = runSyntheticOnDevice(core, plainModel, device, "graph: dense i8 matmul",
-                                               size, iterations, warmupIterations);
+                                               size, iterations, warmupIterations, npuTurbo);
             if (!result.success) {
                 // Fallback for plugins that reject plain i8 MatMul operands.
                 SyntheticModelStorage quantizedStorage;
                 const auto quantizedModel = buildQuantizedMatmulModel(size, quantizedStorage);
                 auto fallback = runSyntheticOnDevice(core, quantizedModel, device,
                                                      "graph: FQ-annotated fallback (i8 operands rejected)",
-                                                     size, iterations, warmupIterations);
+                                                     size, iterations, warmupIterations, npuTurbo);
                 if (fallback.success) {
                     results.push_back(std::move(fallback));
                     continue;

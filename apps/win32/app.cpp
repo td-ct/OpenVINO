@@ -114,6 +114,8 @@ struct Settings {
     std::uint64_t syntheticSize = 4096;
     std::string syntheticDevice = "all";
     bool syntheticSweep = true;
+    bool syntheticTurbo = true;
+    std::string powerScheme;
     bool background = false;
     bool imageSelected = false;
     std::chrono::milliseconds backgroundDelay{0};
@@ -147,6 +149,8 @@ public:
             runBenchmark();
         } else if (settings_.command == "synthetic") {
             runSynthetic();
+        } else if (settings_.command == "power-scheme") {
+            changePowerScheme();
         } else {
             throw std::invalid_argument("Unknown command: " + settings_.command);
         }
@@ -184,6 +188,10 @@ private:
             else if (argument == "--download-models") setCommand("download-models");
             else if (argument == "--benchmark") setCommand("benchmark");
             else if (argument == "--synthetic") setCommand("synthetic");
+            else if (argument == "--power-scheme") {
+                setCommand("power-scheme");
+                settings_.powerScheme = requireValue(arguments, i);
+            }
             else if (argument == "--open-update") setCommand("open-update");
             else if (argument == "--install") {
                 setCommand("install");
@@ -204,6 +212,12 @@ private:
                 settings_.syntheticSweep = false;
             }
             else if (argument == "--sweep") settings_.syntheticSweep = true;
+            else if (argument == "--turbo") {
+                const std::string value = requireValue(arguments, i);
+                if (value == "on" || value == "true" || value == "1") settings_.syntheticTurbo = true;
+                else if (value == "off" || value == "false" || value == "0") settings_.syntheticTurbo = false;
+                else throw std::invalid_argument("Invalid turbo value (expected on|off): " + value);
+            }
             else if (argument == "--device") settings_.syntheticDevice = requireValue(arguments, i);
             else if (argument == "--background") settings_.background = true;
             else if (argument == "--background-delay-ms") {
@@ -316,12 +330,32 @@ private:
         return engine;
     }
 
+    void changePowerScheme() {
+        std::cout << "Active power scheme: " << win::activePowerScheme() << '\n';
+        if (!confirm("Switch the system-wide power scheme to '" + settings_.powerScheme + "'?")) {
+            std::cout << "Cancelled\n";
+            return;
+        }
+        if (!win::setActivePowerScheme(settings_.powerScheme)) {
+            throw std::runtime_error("Unknown or rejected power scheme: " + settings_.powerScheme +
+                                     " (allowed: high-performance, balanced, power-saver)");
+        }
+        std::cout << "Active power scheme: " << win::activePowerScheme() << '\n';
+    }
+
     void systemCheck() const {
         std::cout << "Resource root: " << settings_.resourceRoot << '\n';
         std::cout << "Data root: " << settings_.dataRoot << '\n';
         if (!settings_.runtimeRoot.empty()) {
             std::cout << "Runtime root: " << settings_.runtimeRoot << '\n';
         }
+        const std::string powerScheme = win::activePowerScheme();
+        std::cout << "Power scheme: " << powerScheme;
+        if (powerScheme != "High performance") {
+            std::cout << "  (for max-performance measurements switch to High performance:"
+                         " --power-scheme high-performance)";
+        }
+        std::cout << '\n';
         std::vector<std::string> devices;
         try {
             auto engine = ensureEngine();
@@ -634,9 +668,11 @@ private:
                       << 2.0 * size * size * size / 1e9 << " GFLOP per inference)";
         }
         std::cout << " | iterations: " << settings_.iterations
-                  << " | warmup: " << settings_.warmupIterations << '\n';
+                  << " | warmup: " << settings_.warmupIterations
+                  << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off") << '\n';
         const auto results = win::runSyntheticInt8PeakTest(devices, sizes,
-                                                           settings_.iterations, settings_.warmupIterations);
+                                                           settings_.iterations, settings_.warmupIterations,
+                                                           settings_.syntheticTurbo);
         std::string currentDevice;
         const win::SyntheticPeakResult* best = nullptr;
         const auto flushBest = [&]() {
@@ -695,6 +731,7 @@ private:
                          "[7] Install dependency or open driver page\n"
                          "[8] Toggle NPU background mode and delay\n"
                          "[9] Synthetic INT8 peak test (Sweep oder Einzelgröße)\n"
+                         "[P] Show/switch power scheme\n"
                          "[B] Start benchmark\n"
                          "[U] Open Windows Update\n"
                          "[Q] Quit\n"
@@ -762,7 +799,27 @@ private:
                     } else {
                         settings_.syntheticSweep = true;
                     }
+                    std::cout << "NPU turbo [" << (settings_.syntheticTurbo ? "on" : "off")
+                              << "], new value (on/off, Enter = keep): " << std::flush;
+                    std::string turboValue;
+                    std::getline(std::cin, turboValue);
+                    if (turboValue == "on") settings_.syntheticTurbo = true;
+                    else if (turboValue == "off") settings_.syntheticTurbo = false;
                     runSynthetic();
+                } else if (command == "p" || command == "P") {
+                    std::cout << "Active power scheme: " << win::activePowerScheme() << '\n';
+                    std::cout << "Target: [H] High performance, [B] Balanced, [S] Power saver,"
+                                 " Enter = cancel: " << std::flush;
+                    std::string choice;
+                    std::getline(std::cin, choice);
+                    if (choice == "h" || choice == "H") settings_.powerScheme = "high-performance";
+                    else if (choice == "b" || choice == "B") settings_.powerScheme = "balanced";
+                    else if (choice == "s" || choice == "S") settings_.powerScheme = "power-saver";
+                    else {
+                        std::cout << "Cancelled\n";
+                        continue;
+                    }
+                    changePowerScheme();
                 } else if (command == "b" || command == "B") runBenchmark();
                 else if (command == "u" || command == "U") win::openWindowsUpdate();
                 else if (command == "q" || command == "Q") return 0;
@@ -784,7 +841,8 @@ private:
                      "              [--flops <gflops>] [--background] [--background-delay-ms 10]\n"
                      "              [--output prefix]\n"
                      "  --synthetic [--sweep] [--size 4096] [--device all|CPU|GPU|NPU]\n"
-                     "              [--iterations 20] [--warmup 3]\n"
+                     "              [--iterations 20] [--warmup 3] [--turbo on|off]\n"
+                     "  --power-scheme <high-performance|balanced|power-saver>\n"
                      "  --open-update\n\n"
                      "General options: --resource-root <dir> --data-root <dir>\n"
                      "                 --runtime-root <dir> (OpenVINO toolkit root; only the\n"
@@ -796,6 +854,11 @@ private:
                      "Default is a size sweep (512, 1000, 1024, 2048, 4096; 1000 is a\n"
                      "non-aligned reference) with a BEST line per device; --size N runs\n"
                      "a single matrix size, --sweep forces the ladder explicitly.\n"
+                     "--turbo on|off sets the NPU turbo property for synthetic compiles\n"
+                     "(default on; only applied to NPU, with automatic retry without it).\n"
+                     "--power-scheme switches the Windows power scheme system-wide\n"
+                     "(asks for confirmation); CPU/GPU clocks are not toggleable via\n"
+                     "OpenVINO, the power scheme is their lever.\n"
                      "Without a command the interactive menu starts. B starts the benchmark.\n";
     }
 };
