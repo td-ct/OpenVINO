@@ -4,6 +4,7 @@
 #include <openvino/runtime/intel_npu/properties.hpp>
 
 #include <cstring>
+#include <iomanip>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -81,6 +82,55 @@ private:
     ov::Core core_;
 };
 
+std::string precisionLabel(const std::string& key) {
+    if (key == "f16") return "FP16";
+    if (key == "f32") return "FP32";
+    if (key == "bf16") return "BF16";
+    if (key == "i8") return "INT8";
+    if (key == "u8") return "UINT8";
+    return key;
+}
+
+// DEVICE_GOPS reaches us via Any::print as "{f16:24576,i8:49152,...}".
+// Typed access (Any::as<T>) is deliberately not used: its inline
+// OPENVINO_THROW paths import the ov::Exception::default_msg data symbol,
+// which breaks /DELAYLOAD linking (LNK1194). Parsing the printed map
+// keeps this translation unit free of such imports.
+std::string formatPeakTops(const std::string& printed) {
+    if (printed.size() < 2 || printed.front() != '{' || printed.back() != '}') {
+        return {};
+    }
+    const std::string body = printed.substr(1, printed.size() - 2);
+    std::ostringstream out;
+    bool first = true;
+    for (std::size_t start = 0; start <= body.size();) {
+        const auto comma = body.find(',', start);
+        const auto entry = body.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        const auto colon = entry.find(':');
+        if (colon != std::string::npos) {
+            double gops = 0.0;
+            try {
+                gops = std::stod(entry.substr(colon + 1));
+            } catch (const std::exception&) {
+                gops = 0.0;
+            }
+            if (gops > 0.0) {
+                if (!first) {
+                    out << ", ";
+                }
+                first = false;
+                out << precisionLabel(entry.substr(0, colon)) << " " << std::fixed << std::setprecision(1)
+                    << gops / 1000.0 << " TOPS";
+            }
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return out.str();
+}
+
 }
 
 std::unique_ptr<IInferenceEngine> createOpenVinoEngine() {
@@ -113,7 +163,16 @@ std::vector<std::string> openVinoDeviceDetails(const std::string& device) {
     add("full name", "FULL_DEVICE_NAME");
     add("type", "DEVICE_TYPE");
     add("capabilities", "OPTIMIZATION_CAPABILITIES");
-    add("GOPS", "DEVICE_GOPS");
+    try {
+        std::ostringstream out;
+        core.get_property(device, "DEVICE_GOPS").print(out);
+        const std::string tops = formatPeakTops(out.str());
+        if (!tops.empty()) {
+            lines.push_back("peak compute: " + tops);
+        }
+    } catch (const std::exception&) {
+        // Property not supported by this device or plugin.
+    }
     add("PCI", "DEVICE_PCI_INFO");
     add("thermal (C)", "DEVICE_THERMAL");
     if (device == "GPU") {
