@@ -17,6 +17,7 @@ add_library(ovwb_core STATIC
     core/src/image.cpp
     core/src/json.cpp
     core/src/model_catalog.cpp
+    core/src/npu_strategy.cpp
     core/src/postprocessing.cpp
     core/src/preprocessing.cpp
     core/src/results.cpp

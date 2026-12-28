@@ -1,6 +1,6 @@
 # Core Ultra 7 355: CPU, GPU, NPU und TOPS/PTOPS
 
-**Stand der Quellenrecherche:** 2026-12-27
+**Stand der Quellenrecherche:** 2026-12-28
 
 **Betrachtete Plattform:** Intel Core Ultra 7 Processor 355 (Panther Lake), Windows, OpenVINO 2026.3.1
 
@@ -43,6 +43,10 @@ Wichtig für diesen Benchmark:
 | [OpenVINO FakeQuantize-1](https://docs.openvino.ai/2026/documentation/openvino-ir-format/operation-sets/operation-specs/quantization/fake-quantize-1.html) | FakeQuantize quantisiert Floating-Point-Werte in diskrete **Floating-Point**-Werte; die Ausgabe hat denselben Floating-Point-Typ wie die Eingabe | FQ ist eine Quantisierungsannotation, nicht automatisch ein Hardware-Kernel mit Integer-Arithmetik. |
 | [OpenVINO Performance-Messmethodik](https://docs.openvino.ai/2026/about-openvino/performance-benchmarks/getting-performance-numbers.html) | Misst tatsächliche Inferenzzeit ohne Pre/Postprocessing und berichtet FPS; empfiehlt viele Iterationen, Warmup und Kontrolle von Power/Throttling | Das ist Anwendungs-Benchmarking, nicht Intels Silizium-Peak-Validierung. |
 | [NPU Compiler Profiling Guide](https://github.com/openvinotoolkit/npu_compiler/blob/develop/guides/how_to_use_profiling.md) | Task-Profiling ist experimentell und kann je nach NPU-Generation unvollständig sein. Profiling erzeugt zusätzlichen CMX-/DMA-Overhead; Zeitstempel und DMA-/DPU-Überlappungen haben plattformabhängige Grenzen | DPU-/DMA-Zeiten sind hilfreich für Engpassanalysen, aber keine direkte MAC-Auslastungs- oder Precision-Messung. Für Maximalläufe sollte Profiling getrennt betrachtet werden. |
+| [NPU Full Search Tiling Algorithm](https://github.com/openvinotoolkit/npu_compiler/blob/develop/src/vpux_compiler/docs/passes/full_search_tiling_algorithm.md) | Tiling-Kandidaten müssen in CMX passen; die Kosten enthalten DMA, Compute und Stalls. ISOLATED, PREFETCH und PIPELINE haben unterschiedliche Überlappungs- und Speicherkosten | Mehr Tiles oder eine kleinere temporale Kachel sind nicht automatisch schneller. Die Zerlegung muss zusammen mit CMX-/DMA-Kosten betrachtet werden. |
+| [NPU Compiler Auto Tuning](https://github.com/openvinotoolkit/npu_compiler/blob/develop/src/vpux_compiler/docs/guides/auto_tuning.md) | Die Compiler-Suche variiert Multi-Cluster- und temporale Tiling-Strategien; `enable-tiling-full-search-space=true` ist dokumentiert. Die Suche ist primär für compute-bound Convolutions ausgelegt | Der Schalter änderte im lokalen MatMul-Workload die M/N-Zerlegung nicht. Er ist kein Garantie für lineare Tile-Skalierung. |
+| [NPU Strategy JSON Debug Guide](https://github.com/openvinotoolkit/npu_compiler/blob/develop/src/vpux_compiler/docs/guides/how_to_debug.md) | `write-strategy-to-json` schreibt Entscheidungen nach `strategy_out.json`; `read-strategy-from-json` liest manuelle Vorgaben aus `strategy_in.json` | Die installierte Release-Runtime akzeptiert die Config-Optionen. Strategie-JSON ist experimentell und nur für das passende Modell, die Operation und Shape gültig. |
+| [NPU Compiler Public Options](https://github.com/openvinotoolkit/npu_compiler/blob/develop/src/vpux_compiler/include/vpux/compiler/core/public_options.hpp) | Listet unter anderem Optimization Level 0–3 sowie Strategy-JSON-Read/Write-Optionen; hohe Level können mehr Compile-Zeit und Speicher benötigen | Lokal änderten Level 2/3 und Full Search die Zerlegung dieses Workloads nicht. Höhere Level sind daher kein pauschaler TOPS-Hebel. |
 
 **Ergebnis der Quellenprüfung:** In den geprüften öffentlichen Quellen wurde kein vollständiges, reproduzierbares Intel-Protokoll für die exakten 40/49-TOPS-Werte des Core Ultra 355 gefunden. Öffentlich belegt sind Peak-Definitionen, Annahmen und teilweise hohe Beschreibungen interner Microbenchmarks. Das ist nicht dasselbe wie die Behauptung, Intel habe generell keine Messverfahren.
 
@@ -179,6 +183,18 @@ Daraus folgt nicht, dass jeder Tile gemessene 16,38 TOPS liefert. `49,15 / 3 = 1
 
 Die NPU-Doku beschreibt Turbo als Hinweis, die maximale NPU-Frequenz und Speicherthroughput innerhalb der Plattform-TDP zu halten. Turbo kann zusätzliche Compile-Zeit, zusätzlichen Speicherbedarf und Kompatibilitätsprobleme verursachen und ist für nachhaltige Last nicht unbedingt geeignet.
 
+**Dimensionskorrektur für die Strategy-JSON:** Die MatMuls werden als `VPU.NCE.Convolution` mit Tensoren in `[N,C,H,W]` dargestellt. Hier bleibt **K=C=1024 voll**; H×W ist der M-Chunk und die erste Gewichtsdimension ist der N-Chunk. Die Standardzerlegung ist deshalb **M/N, nicht K/N**. Eine frühere Interpretation von H als K-Chunk war falsch.
+
+Für vier 1024³-MatMuls ergeben die exportierten Standard-Strategien:
+
+| Tiles | Multi-Cluster / temporale C | M- und N-Chunks | DPU-Tasks |
+|---:|---|---|---:|
+| 1 | `NONE`, C=16 (Layer 3: C=32) | volles M=1024, N=64 (Layer 3: N=32) | 80 auf Cluster 0 |
+| 2 | `SplitOverHeight`, C=16/C=32 | M=512 je Cluster, N=64/32 | 160, davon 80 je Cluster |
+| 3 | `SplitOverHeight`, C=8/C=16 | M=344/336 je Cluster, N=128/64 | 120, davon 40 je Cluster |
+
+Alle Mapping-Varianten enthalten zusammen exakt **4.294.967.296 MACs**. Die Standard-Mappings duplizieren also keine nutzbare Modellarbeit. `C` in der Strategy-JSON ist eine temporale Tiling-Größe und keine Reduktion von K.
+
 ### 5.2 Lokale QDQ-Messungen und ihre Beweisgrenze
 
 Für die späteren Messungen wurde ein statischer QDQ-ONNX-Graph erzeugt und als OpenVINO-IR importiert (nicht NNCF). Aktivierungen wurden als UINT8, Gewichte als INT8 quantisiert; auch die Ausgaben wurden QDQ-annotiert.
@@ -240,6 +256,70 @@ Die Codepfade erklären, warum die Anwendung dabei nicht reagierte:
 
 Nach dem Abbruch wurde die Suche mit `--memory-limit-mb 128` und einem kleineren Startgraphen wiederholt; dadurch wurde der `4096/L4`-Kandidat übersprungen. Das machte die Suche praktisch, beweist aber nicht, dass 4096/L4 grundsätzlich unmöglich oder dass das gefundene NPU-Ergebnis ein absolutes Maximum ist.
 
+### 5.6 Experimenteller Strategy-C-Modus in der Workbench
+
+#### Funktionsweise und Beweisgrenzen
+
+Der Modus ist **standardmäßig aus** und nur für die NPU verfügbar. `--npu-strategy-c off|N` akzeptiert `off` oder eine Zweierpotenz bis 1024. Bei aktivem Modus führt die App folgende Schritte aus:
+
+1. Standardkompilierung mit `write-strategy-to-json=true` und umgangenem UMD-Cache, damit eine aktuelle `strategy_out.json` entsteht.
+2. Das MatMul mit dem niedrigsten numerischen `matmul_<index>` (normalerweise das erste Modell-MatMul) wird auf N gesetzt; die übrigen MatMul-C-Werte werden mit demselben **exakten ganzzahligen** Verhältnis skaliert. Namen ohne Index verwenden einen deterministischen lexikografischen Fallback. Nicht ganzzahlige oder nicht unterstützte Ergebnisse werden abgelehnt. `multiClusterStrategy`, andere Tiling-Dimensionen und Nicht-MatMul-Operationen bleiben unverändert.
+3. Neue Kompilierung mit `read-strategy-from-json=true`.
+4. Baseline und Strategie erhalten denselben deterministischen Input. Vor Warmup und Zeitmessung muss die Strategy-Ausgabe **byte-identisch** zur Baseline sein; andernfalls bricht der Lauf mit einem Fehler ab.
+5. Bei aktivierter Präzisionsprüfung werden DPU-Task-Typen sowie die tatsächlich beobachteten Cluster-Namen/PIDs aus einem temporären Task-Profil ausgelesen.
+
+Das ist eine modell-, operations- und shape-spezifische Experimentierfunktion. **C=8 ist kein fest verdrahteter Default**, sondern nur ein möglicher Kandidat. `NPU_COMPILATION_MODE_PARAMS` und Strategy-JSON sind experimentell; manuelle Strategies können CMX-Zuweisungen verletzen oder die Kompilierung scheitern lassen. Die Release-Runtime verwendet feste Strategy-Dateinamen im prozessweiten Arbeitsverzeichnis. Die App serialisiert diese Compiles in einem temporären Workspace und stellt das vorherige Verzeichnis auch bei Fehlern wieder her; andere gleichzeitige pfadabhängige Arbeit ist währenddessen zu vermeiden.
+
+Die Cluster-Anzeige ist ein Readback der im Profil beobachteten DPU-Tasks, **kein Live-Auslastungszähler**. Profiling kann selbst DMA-/CMX-Verhalten und Leistung verändern. `--no-precision-check` reduziert diesen Overhead, lässt dann aber auch die Cluster-Evidenz weg. Bitidentische Outputs beweisen Korrektheit für den getesteten Input, nicht die interne MAC-Precision, XMX-/DPU-Auslastung oder Intels Peak-Protokoll.
+
+#### Lokale Strategy-Messungen
+
+Die frühere Skript-Messreihe mit demselben QDQ-Modell ergab folgende Mediane; alle getesteten SOH-Varianten hatten bitidentische Outputs zur Ein-Tile-Referenz:
+
+| Variante | 1 Request | 2 Requests | 8 Requests |
+|---|---:|---:|---:|
+| Standard, 2 Tiles, SOH C=16 | 9,79 TOPS | 11,15 TOPS | 11,97 TOPS |
+| manuell SOH C=8, 2 Tiles | 11,19 TOPS | 12,72 TOPS | **14,10 TOPS** |
+| manuell SOH C=4, 2 Tiles | 11,34 TOPS | 12,41 TOPS | 13,54 TOPS |
+| Standard, 3 Tiles, SOH C=8 | 12,07 TOPS | 13,80 TOPS | **15,17 TOPS** |
+| manuell SOH C=4, 3 Tiles | 12,28 TOPS | 13,76 TOPS | 14,95 TOPS |
+
+C=8 verbesserte damit den Zwei-Tile-Einbruch in dieser Messreihe, blieb bei acht Requests aber hinter dem Drei-Tile-Standard zurück. `SplitOverKernel` mit vollem M/K verteilte zwar N, duplizierte aber Aktivierungen und erhöhte DMA-/CMX-Last; es war langsamer. SOK C=4 scheiterte zusätzlich am CMX-Scheduler. `enable-tiling-full-search-space`, Optimization Level 2/3 und `performance-hint-override=latency` änderten die Zerlegung dieses Workloads nicht.
+
+Ein anschließender A/B-Lauf direkt über die neue Workbench verwendete 1024×1024×1024, vier Layer, zwei Tiles, acht Requests, Throughput, Turbo an, 50 Iterationen und 10 Warmup-Läufe. **Bedingungen: Akku, Windows Balanced, kein Power Boost, je Variante ein Einzellauf.** Die Werte sind deshalb nur ein Funktions- und Richtungstest, keine Peak-Messung und nicht direkt mit den obigen Medianen vergleichbar:
+
+| Variante | Compile | TOPS | DPU-Tasks / aktive Cluster | Output-Prüfung |
+|---|---:|---:|---|---|
+| Standard C=16 | 2.503,65 ms | 10,10 | 160 / 2 | Referenz |
+| Strategy C=8 | 3.160,10 ms (Baseline + Strategy) | **11,57** | 80 / 2 | bitidentisch, Checksumme jeweils -25.339,94 |
+
+Das sind in diesem einzelnen Lauf etwa **14,6 % mehr TOPS** bei C=8. Die kleinere Task-Zahl bedeutet nicht weniger Modellarbeit; die MAC-Gesamtzahl bleibt konstant. Aus diesem Einzellauf folgt weder ein stabiler Median noch lineare Tile-Skalierung oder die Erreichbarkeit von 49,15 TOPS.
+
+Eine spätere Wiederholung desselben A/B-Laufs nach den Review-Korrekturen lief unter Akku und Windows **Custom** und ergab 10,22 TOPS für Standard sowie 10,15 TOPS für C=8 – wieder mit bitidentischen Outputs und zwei aktiven Clustern. Der frühere Vorteil ist damit **nicht als stabiler Median bestätigt**. Die Wiederholung bestätigt die Funktions- und Korrektheitsprüfung, zeigt aber zugleich die Abhängigkeit von Energieschema, Thermik und Messstreuung.
+
+Ein wiederholter Ladder-Lauf unter denselben Akku-/Balanced-Bedingungen, aber mit 20 Iterationen/3 Warmup, acht Requests, Latency und drei Tiles wählte bewusst **Strategy off**: Die Such-Mediane lagen bei 14,12 TOPS für off sowie 13,85/13,70/13,32 TOPS für C=4/8/16. Die Finalwertung von off lag bei 12,97 TOPS, der anschließende gespeicherte S-Lauf bei 13,05 TOPS mit drei aktiven Clustern. Die Differenz zwischen kurzer Suche und Finalwertung zeigt die verbleibende Messstreuung; die Ladder erzwingt also weder C=8 noch irgendeinen anderen Override.
+
+#### Bedienung
+
+Ein einzelner experimenteller Lauf verwendet beispielsweise (Pfade anpassen):
+
+```bat
+OpenVINOWorkbench.exe --synthetic-benchmark --device NPU ^
+  --runtime-root C:\Intel\OpenVINO --data-root C:\Temp\ovwb-strategy ^
+  --synthetic-ir C:\Temp\tower_1024_4_qdq.xml --ir-shape 1024x1024x1024 ^
+  --layers 4 --requests 8 --hint throughput --tiles 2 --turbo on ^
+  --iterations 50 --warmup 10 --check-precision --npu-strategy-c 8
+```
+
+`--npu-strategy-ladder` ist **ausschließlich** eine Auto-Tuning-Option. Es fügt nach der NPU-Tiles/Turbo-Stufe die Kandidaten `off/4/8/16` hinzu. Ein direkter S-Lauf mit aktivierter, aber noch nicht ausgeführter Ladder wird mit einem eindeutigen Fehler abgelehnt:
+
+```bat
+OpenVINOWorkbench.exe --auto-tune [dieselben IR-/NPU-Optionen] --npu-strategy-ladder
+OpenVINOWorkbench.exe --synthetic-benchmark --profile auto [dieselben IR-Optionen]
+```
+
+Interaktiv wird die Ladder über **L** aktiviert, **A** optimiert und **S** verwendet anschließend den gespeicherten Gewinner. Die Parameter liegen einschließlich `npuStrategyC` unter `dataRoot/config/synthetic-tuned-NPU.json`. Ein manueller Einzelwert wird über **L** oder `--npu-strategy-c off|N` gesetzt. Fehlgeschlagene Kandidaten und Output-Abweichungen werden nicht als erfolgreicher Tuning-Kandidat gewertet. Such- und Final-Scores laufen mit identischen Bedingungen **ohne Precision-/CPU-Profiling**; S wendet die aktivierten Evidenz-Optionen separat an, damit Profiling-Overhead nicht nachträglich in den Tuning-Vergleich einfließt.
+
 ## 6. Wie man näher an die Intel-PTOPS-Werte kommen kann
 
 Die folgenden Faktoren beschreiben nur den Abstand zu den lokalen Referenzwerten, nicht zu einem reproduzierten Intel-Protokoll:
@@ -249,6 +329,8 @@ Die folgenden Faktoren beschreiben nur den Abstand zu den lokalen Referenzwerten
 | CPU | etwa 2,0 TOPS im früheren Auto-Lauf | kein SKU-355-CPU-Peak auf ARK | kein belastbarer prozentualer Vergleich |
 | GPU | etwa 27,2 TOPS | 40,96 TOPS | etwa 66 %; Faktor **1,51** bis zum Referenzwert |
 | NPU | Median 14,99 TOPS; bester Einzelwert 15,76 TOPS | 49,15 TOPS | etwa 30–32 %; Faktor **3,28** beziehungsweise **3,12** |
+
+Der neue Strategy-A/B-Einzellauf unter Akku/Balanced erreichte 10,10 beziehungsweise 11,57 TOPS und ist **nicht** als Ersatz für die obigen sorgfältigeren Median-Messungen zu lesen. Er zeigt nur, dass die integrierte Strategy-Auswahl technisch funktioniert und in dieser Konfiguration einen Zwei-Tile-Nachteil verringern kann.
 
 ### 6.1 Zuerst die Messbarkeit verbessern
 
@@ -263,7 +345,7 @@ Die folgenden Faktoren beschreiben nur den Abstand zu den lokalen Referenzwerten
 1. **Passenden Graphen statt immer längerer Türme:** statisches NNCF-/QDQ-IR mit einem oder wenigen dichten MatMul-/Convolution-Operationen testen. Lange Türme vervielfachen Gewichte, Q/DQ-Operationen und Compiler-Tiling.
 2. **Arithmetische Intensität erhöhen:** M, N, K und Batch getrennt staffeln; alignierte Shapes und gute Datenwiederverwendung verwenden. M=1 ist eher ein bandbreitenlimitierter Decode-Fall und kein Peak-Nachweis.
 3. **Speicher- und Layout-Engpässe untersuchen:** DPU-, DMA-, CMX-, Spill- und Konvertierungs-Tasks im Profil vergleichen. Ziel ist, die MAC-Arrays länger mit Daten zu versorgen und DDR-/CMX-Transfers zu reduzieren.
-4. **Compiler-Mapping variieren:** `NPU_TILES=auto/1/2/3`, Turbo an/aus, Throughput/Latency und Requests getrennt testen. Die dokumentierte `compilation_mode_params`-/Optimization-Level-Option nur nach Prüfung der installierten Runtime verwenden.
+4. **Compiler-Mapping variieren:** `NPU_TILES=auto/1/2/3`, Turbo an/aus, Throughput/Latency und Requests getrennt testen. Optional die experimentelle Strategy-C-Ladder verwenden, aber jeden Kandidaten mit Output-Vergleich und Cluster-Readback prüfen. Optimization Level und Full Search nur nach Prüfung der installierten Runtime verwenden; beide änderten hier die Zerlegung nicht.
 5. **Precision unabhängig bestätigen:** Neben QDQ-Task-Typen eine hardwarenahe Precision-/Kernel-Aussage oder ein geeignetes Intel-Werkzeug suchen; FP16- und INT8-Varianten mit möglichst vergleichbarem übrigem Overhead vergleichen.
 6. **Stabiles Plateau messen:** Netzteil, High performance, Turbo nach Eignung, eine kühle und anderweitig unbelastete Maschine, separate Prozesse, Warmup und viele Iterationen; Median mehrerer Läufe statt erstem Turbo-Burst.
 
@@ -283,10 +365,12 @@ CPU/GPU/NPU und FULL_DEVICE_NAME
 OpenVINO-, Plugin-, Compiler- und Treiberversion
 Graph: plain-i8, FQ, QDQ/NNCF oder FP32; Shape M×K×N und Layer L
 Requests, Streams/Threads, Performance-Hint, NPU-Tiles und Turbo
+Experimentelle Strategy C, Baseline C und gegebenenfalls Ladder-Kandidat
 Affinity/Thread-Pinning, falls Core-spezifische Aussagen gemacht werden
 Netzteil, Windows-Energieschema, Thermik und andere Systemauslastung
 Warmup, Iterationen, Wiederholungen, Median und Streuung
-Precision-Nachweise und deren Grenzen
+Precision-Nachweise, aktive DPU-Cluster/PIDs und deren Grenzen
+Bei Strategy-Läufen: bitidentischer Output-Vergleich und Profiling an/aus
 Compile-Zeit und Speicherverbrauch, besonders bei großen NPU-Türmen
 ```
 
@@ -296,13 +380,13 @@ Ein sinnvoller nächster NPU-Lauf verwendet ein kleines, statisches QDQ-/NNCF-IR
 OpenVINOWorkbench.exe --auto-tune --device NPU --profile peak --size 1024 --layers 1 --memory-limit-mb 128 --boost-power
 ```
 
-Das ist eine Risikoreduktion für den Compile-Hänger, **keine** Garantie für höhere TOPS. Für importierte IRs bleibt die Geometrie fest; dort werden nur Execution-/NPU-Parameter variiert.
+Das ist eine Risikoreduktion für den Compile-Hänger, **keine** Garantie für höhere TOPS. Für importierte IRs bleibt die Geometrie fest; dort werden Execution-/NPU-Parameter und optional die Strategy-C-Stufe variiert.
 
 ## 8. Fazit
 
 - **PTOPS: P = Peak, nicht Predicted.** Intel beschreibt die NPU-/GPU-Werte als berechnete Peaks unter Annahmen.
 - **CPU:** Der 355 hat 4 P- und 4 LP-E-Cores. Lokal wurde INT8 mit AVX2/VNNI/DL Boost ausgewählt, nicht AMX. Ohne Affinity/Telemetrie ist die tatsächlich parallele Core-Verteilung nicht aus der TOPS-Zahl ableitbar.
 - **GPU:** 40/40,96 TOPS sind ein ganzer GPU-Referenzpeak für dichte INT8-XMX-Workloads. Lokal wurde ein i8-Kernel nachgewiesen, aber nicht seine XMX-Nutzung oder eine Pro-Xe-Skalierung.
-- **NPU:** 49/49,15 TOPS sind ein ganzer NPU-Referenzpeak. QDQ/Tasks und A/B-Messungen liefern starke Hinweise auf einen quantisierten Pfad, aber keinen vollständigen Beweis der internen MAC-Precision. Die Tile-Messungen sind nicht linear.
+- **NPU:** 49/49,15 TOPS sind ein ganzer NPU-Referenzpeak. QDQ/Tasks und A/B-Messungen liefern starke Hinweise auf einen quantisierten Pfad, aber keinen vollständigen Beweis der internen MAC-Precision. Die Tile-Messungen sind nicht linear. Die optionale Strategy-C-Ladder kann den Zwei-Tile-Einbruch verringern; Standard drei Tiles blieb in der bisherigen Messreihe vorn, und kein Kandidat ist als allgemeiner Peak-Schalter bewiesen.
 - **Hänger:** Die ersten Fehler waren ungültige rohe i8-Operanden. Die lange Nichtreaktion war ein aktiver, speicherintensiver synchroner VPUX-Compile großer FQ-Türme ohne Timeout, nicht nachweislich eine hängende NPU-Inferenz.
-- **Nächster Hebel:** bessere Graphen und Speicher-/Compiler-Auslastung, verlässliche Precision-Nachweise und Compile-Limits — nicht einfach größere Matrizen oder mehr Requests.
+- **Nächster Hebel:** bessere Graphen und Speicher-/Compiler-Auslastung, verlässliche Precision-Nachweise und Compile-Limits. Die neue Strategy-C-Ladder ist ein zusätzliches, output-geprüftes Experimentierwerkzeug — nicht einfach größere Matrizen, mehr Requests oder ein fest eingestelltes C=8.

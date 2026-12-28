@@ -1,5 +1,7 @@
 #include "platform.hpp"
 
+#include <ovwb/npu_strategy.hpp>
+
 #include <openvino/openvino.hpp>
 #include <openvino/core/model.hpp>
 #include <openvino/op/constant.hpp>
@@ -20,6 +22,9 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -446,6 +451,167 @@ void fillSyntheticInput(ov::InferRequest& request) {
     }
 }
 
+ov::CompiledModel compileWithTurboRetry(ov::Core& core, const std::shared_ptr<ov::Model>& model,
+                                        const std::string& device, ov::AnyMap configuration,
+                                        std::string& executionNote) {
+    try {
+        return core.compile_model(model, device, configuration);
+    } catch (const std::exception& error) {
+        if (device != "NPU" || !isTurboPropertyError(error.what())) {
+            throw;
+        }
+        configuration.erase(ov::intel_npu::turbo.name());
+        const std::string note = " | turbo key rejected, ran without";
+        if (executionNote.find(note) == std::string::npos) {
+            executionNote += note;
+        }
+        return core.compile_model(model, device, configuration);
+    }
+}
+
+std::string readStrategyFile(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("Cannot read NPU strategy file: " + path.string());
+    }
+    std::ostringstream content;
+    content << input.rdbuf();
+    return content.str();
+}
+
+void writeStrategyFile(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output << text;
+    if (!output) {
+        throw std::runtime_error("Cannot write NPU strategy file: " + path.string());
+    }
+}
+
+// The release compiler uses fixed strategy file names in the process-wide
+// current working directory. Strategy compiles are serialized below; callers
+// must not do other current-path-dependent work concurrently. The scoped
+// workspace restores the previous path even when compilation fails.
+class ScopedStrategyWorkspace {
+public:
+    explicit ScopedStrategyWorkspace(const void* identity) : originalPath_(std::filesystem::current_path()) {
+        const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+        path_ = std::filesystem::temp_directory_path() /
+                ("ovwb-npu-strategy-" + std::to_string(suffix) + "-" +
+                 std::to_string(reinterpret_cast<std::uintptr_t>(identity)));
+        try {
+            std::filesystem::create_directories(path_);
+            std::filesystem::current_path(path_);
+        } catch (...) {
+            std::error_code error;
+            std::filesystem::current_path(originalPath_, error);
+            std::filesystem::remove_all(path_, error);
+            throw;
+        }
+    }
+
+    ~ScopedStrategyWorkspace() {
+        std::error_code error;
+        std::filesystem::current_path(originalPath_, error);
+        std::filesystem::remove_all(path_, error);
+    }
+
+    ScopedStrategyWorkspace(const ScopedStrategyWorkspace&) = delete;
+    ScopedStrategyWorkspace& operator=(const ScopedStrategyWorkspace&) = delete;
+
+    const std::filesystem::path& path() const { return path_; }
+
+private:
+    std::filesystem::path originalPath_;
+    std::filesystem::path path_;
+};
+
+struct StrategyReference {
+    StrategyReference(ov::element::Type type, ov::Shape outputShape, std::vector<std::uint8_t> outputBytes)
+        : elementType(type), shape(std::move(outputShape)), bytes(std::move(outputBytes)) {}
+
+    ov::element::Type elementType;
+    ov::Shape shape;
+    std::vector<std::uint8_t> bytes;
+};
+
+struct StrategyCompilation {
+    StrategyCompilation(ov::CompiledModel model, StrategyReference output,
+                        std::int64_t baseline, double milliseconds)
+        : compiled(std::move(model)), reference(std::move(output)),
+          baselineC(baseline), compileMs(milliseconds) {}
+
+    ov::CompiledModel compiled;
+    StrategyReference reference;
+    std::int64_t baselineC;
+    double compileMs;
+};
+
+StrategyReference captureOutput(ov::InferRequest& request) {
+    const auto tensor = request.get_output_tensor();
+    const auto* begin = static_cast<const std::uint8_t*>(tensor.data());
+    return StrategyReference(tensor.get_element_type(), tensor.get_shape(),
+                             std::vector<std::uint8_t>(begin, begin + tensor.get_byte_size()));
+}
+
+void validateStrategyOutput(ov::InferRequest& request, const StrategyReference& reference) {
+    const auto tensor = request.get_output_tensor();
+    if (tensor.get_element_type() != reference.elementType || tensor.get_shape() != reference.shape ||
+        tensor.get_byte_size() != reference.bytes.size()) {
+        throw std::runtime_error("NPU strategy output validation failed: output type or shape changed");
+    }
+    const auto* data = static_cast<const std::uint8_t*>(tensor.data());
+    std::size_t differences = 0;
+    for (std::size_t i = 0; i < reference.bytes.size(); ++i) {
+        if (data[i] != reference.bytes[i]) {
+            ++differences;
+        }
+    }
+    if (differences != 0) {
+        throw std::runtime_error("NPU strategy output validation failed: " +
+                                 std::to_string(differences) + " of " +
+                                 std::to_string(reference.bytes.size()) + " output bytes differ");
+    }
+}
+
+StrategyCompilation compileStrategyC(ov::Core& core, const std::shared_ptr<ov::Model>& model,
+                                     const std::string& device, const ov::AnyMap& configuration,
+                                     std::int64_t targetC, std::string& executionNote) {
+    static std::mutex workspaceMutex;
+    std::lock_guard<std::mutex> workspaceLock(workspaceMutex);
+    ScopedStrategyWorkspace workspace(model.get());
+    double compileMs = 0.0;
+
+    auto baselineConfiguration = configuration;
+    baselineConfiguration.insert_or_assign("NPU_BYPASS_UMD_CACHING", ov::Any{true});
+    baselineConfiguration.insert_or_assign(
+        "NPU_COMPILATION_MODE_PARAMS", ov::Any{std::string("write-strategy-to-json=true")});
+    auto compileStart = std::chrono::steady_clock::now();
+    auto baseline = compileWithTurboRetry(core, model, device, baselineConfiguration, executionNote);
+    compileMs += elapsedMs(compileStart, std::chrono::steady_clock::now());
+
+    const auto cUpdate = updateNpuStrategyC(
+        readStrategyFile(workspace.path() / "strategy_out.json"), targetC);
+    writeStrategyFile(workspace.path() / "strategy_in.json", cUpdate.json);
+
+    auto baselineRequest = baseline.create_infer_request();
+    fillSyntheticInput(baselineRequest);
+    baselineRequest.infer();
+    auto reference = captureOutput(baselineRequest);
+
+    auto strategyConfiguration = configuration;
+    strategyConfiguration.insert_or_assign("NPU_BYPASS_UMD_CACHING", ov::Any{true});
+    strategyConfiguration.insert_or_assign(
+        "NPU_COMPILATION_MODE_PARAMS",
+        ov::Any{std::string("read-strategy-from-json=true write-strategy-to-json=true")});
+    compileStart = std::chrono::steady_clock::now();
+    auto compiled = compileWithTurboRetry(core, model, device, strategyConfiguration, executionNote);
+    compileMs += elapsedMs(compileStart, std::chrono::steady_clock::now());
+
+    executionNote += " | strategy C " + std::to_string(targetC) +
+                     " (baseline C " + std::to_string(cUpdate.baselineC) + ")";
+    return StrategyCompilation(std::move(compiled), std::move(reference), cUpdate.baselineC, compileMs);
+}
+
 // Start every request before waiting for any of them. If starting or waiting
 // fails, all requests that were started are still drained before the error is
 // propagated, so no request is destroyed while its inference is active.
@@ -573,6 +739,30 @@ std::string jsonValue(const std::string& line, const std::string& key) {
     return value;
 }
 
+std::int64_t jsonIntegerValue(const std::string& line, const std::string& key) {
+    const std::string quotedKey = "\"" + key + "\"";
+    const auto keyPosition = line.find(quotedKey);
+    if (keyPosition == std::string::npos) {
+        return 0;
+    }
+    const auto colon = line.find(':', keyPosition + quotedKey.size());
+    if (colon == std::string::npos) {
+        return 0;
+    }
+    try {
+        std::size_t consumed = 0;
+        const auto value = std::stoll(line.substr(colon + 1), &consumed);
+        return consumed == 0 ? 0 : static_cast<std::int64_t>(value);
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
+std::string jsonArgsValue(const std::string& line, const std::string& key) {
+    const auto args = line.find("\"args\"");
+    return args == std::string::npos ? std::string() : jsonValue(line.substr(args), key);
+}
+
 bool isMatmulDpuTask(const std::string& line) {
     std::string compact;
     compact.reserve(line.size());
@@ -641,11 +831,23 @@ bool collectTaskPrecisionEvidence(const std::filesystem::path& reportPath, Synth
     std::size_t int8Count = 0;
     std::size_t floatingCount = 0;
     std::size_t otherCount = 0;
+    std::set<std::int64_t> clusterPids;
+    std::map<std::int64_t, std::string> clusterNames;
     std::ostringstream examples;
     std::string line;
     while (std::getline(input, line)) {
+        const auto pid = jsonIntegerValue(line, "pid");
+        if (jsonValue(line, "name") == "process_name") {
+            if (pid > 0) {
+                clusterNames[pid] = jsonArgsValue(line, "name");
+            }
+            continue;
+        }
         if (!isMatmulDpuTask(line)) {
             continue;
+        }
+        if (pid > 0) {
+            clusterPids.insert(pid);
         }
         ++matmulCount;
         const std::string name = jsonValue(line, "name");
@@ -676,6 +878,26 @@ bool collectTaskPrecisionEvidence(const std::filesystem::path& reportPath, Synth
     if (matmulCount == 0) {
         return false;
     }
+    result.npuActiveClusters = clusterPids.size();
+    if (!clusterPids.empty()) {
+        std::ostringstream clusters;
+        clusters << "active DPU clusters " << clusterPids.size() << " [";
+        bool first = true;
+        for (const auto pid : clusterPids) {
+            if (!first) {
+                clusters << ", ";
+            }
+            first = false;
+            const auto name = clusterNames.find(pid);
+            if (name != clusterNames.end() && !name->second.empty()) {
+                clusters << name->second;
+            } else {
+                clusters << "pid " << pid;
+            }
+        }
+        clusters << "]";
+        result.npuClusterEvidence = clusters.str();
+    }
     std::ostringstream summary;
     summary << "DPU MatMul tasks " << int8Count << " INT8-input, " << floatingCount
             << " floating-input, " << otherCount << " other (output may be dequantized)";
@@ -689,6 +911,8 @@ bool collectTaskPrecisionEvidence(const std::filesystem::path& reportPath, Synth
 
 void collectPrecisionEvidence(ov::InferRequest& request, SyntheticPeakResult& result) {
     result.int8ExecutionVerified = false;
+    result.npuActiveClusters = 0;
+    result.npuClusterEvidence.clear();
     try {
         const auto reportPath = precisionReportPath(request);
         ScopedNpuTaskProfiling taskProfiling(reportPath);
@@ -831,9 +1055,12 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
     result.size = size;
     result.shape = importedShape(options);
     result.layers = options.layers;
+    result.npuStrategyC = device == "NPU" ? options.npuStrategyC : -1;
     result.plainInt8Graph = plainInt8Graph;
     result.optimalRequests = parseRequestCount(coreProperty(core, device, "OPTIMAL_NUMBER_OF_INFER_REQUESTS"));
     result.executionNote = graphNote;
+    const bool collectNpuEvidence = device == "NPU" && options.checkPrecision &&
+        (!options.irPath.empty() || options.npuStrategyC > 0);
     try {
         ov::AnyMap configuration;
         // String Anys avoid inline enum/property conversion paths that can
@@ -859,7 +1086,7 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
         if (device == "NPU") {
             // NPU-only properties: other plugins reject unknown config keys at
             // compile time, so CPU/GPU never see them.
-            if (!options.irPath.empty() && options.checkPrecision) {
+            if (collectNpuEvidence) {
                 configuration.emplace("PERF_COUNT", ov::Any{true});
             }
             configuration.emplace(ov::intel_npu::turbo.name(), options.npuTurbo);
@@ -867,23 +1094,20 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
                 configuration.emplace("NPU_TILES", ov::Any{options.npuTiles});
             }
         }
-        // Compile with a retry that drops only the turbo key: some drivers
-        // reject it, while the request/hint/tile settings must be preserved.
+        std::optional<StrategyCompilation> strategyCompilation;
         const auto compileStart = std::chrono::steady_clock::now();
         auto compiled = [&]() -> ov::CompiledModel {
-            try {
-                return core.compile_model(model, device, configuration);
-            } catch (const std::exception& error) {
-                if (device != "NPU" || !isTurboPropertyError(error.what())) {
-                    throw;
-                }
-                ov::AnyMap fallbackConfiguration = configuration;
-                fallbackConfiguration.erase(ov::intel_npu::turbo.name());
-                result.executionNote += " | turbo key rejected, ran without";
-                return core.compile_model(model, device, fallbackConfiguration);
+            if (device == "NPU" && options.npuStrategyC > 0) {
+                strategyCompilation.emplace(
+                    compileStrategyC(core, model, device, configuration,
+                                     options.npuStrategyC, result.executionNote));
+                return std::move(strategyCompilation->compiled);
             }
+            return compileWithTurboRetry(core, model, device, configuration, result.executionNote);
         }();
-        result.compileMs = elapsedMs(compileStart, std::chrono::steady_clock::now());
+        result.compileMs = strategyCompilation
+            ? strategyCompilation->compileMs
+            : elapsedMs(compileStart, std::chrono::steady_clock::now());
         const std::size_t compiledOptimal =
             parseRequestCount(compiledProperty(compiled, "OPTIMAL_NUMBER_OF_INFER_REQUESTS"));
         if (compiledOptimal > 0) {
@@ -898,6 +1122,14 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
         for (std::size_t i = 0; i < requestCount; ++i) {
             requests.push_back(compiled.create_infer_request());
             fillSyntheticInput(requests.back());
+        }
+        if (strategyCompilation) {
+            // The reference was captured after a baseline inference. Run the
+            // custom request once with the same deterministic input before
+            // comparing bytes; comparing an unused output tensor is invalid.
+            requests.front().infer();
+            validateStrategyOutput(requests.front(), strategyCompilation->reference);
+            result.strategyOutputVerified = true;
         }
         for (std::size_t i = 0; i < options.warmupIterations; ++i) {
             runAsyncRound(requests);
@@ -918,7 +1150,7 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
         result.medianMs = stats.medianMs;
         result.p95Ms = stats.p95Ms;
         result.throughputFps = result.wallMs > 0.0 ? completed * 1000.0 / result.wallMs : 0.0;
-        if (!options.irPath.empty() && device == "NPU" && options.checkPrecision) {
+        if (collectNpuEvidence) {
             collectPrecisionEvidence(requests.front(), result);
         }
         if (device == "CPU" && options.checkCpuExecution) {
@@ -1001,6 +1233,16 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
     if (devices.empty()) {
         throw std::invalid_argument("Synthetic benchmark requires at least one device");
     }
+    if (!isValidNpuStrategyC(options.npuStrategyC)) {
+        throw std::invalid_argument("NPU strategy C must be -1 or a positive power of two up to 1024");
+    }
+    if (options.npuStrategyC > 0) {
+        for (const auto& device : devices) {
+            if (device != "NPU") {
+                throw std::invalid_argument("NPU strategy C requires --device NPU");
+            }
+        }
+    }
     const bool importIr = !options.irPath.empty();
     if (importIr) {
         if (sizes.size() != 1 || sizes.front() != options.m) {
@@ -1021,6 +1263,7 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
         result.size = size;
         result.shape = importedShape(options);
         result.layers = options.layers;
+        result.npuStrategyC = device == "NPU" ? options.npuStrategyC : -1;
         result.error = message;
         return result;
     };

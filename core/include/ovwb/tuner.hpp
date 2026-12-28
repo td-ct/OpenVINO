@@ -13,6 +13,7 @@ struct SyntheticTuningParameters {
     std::size_t requests = 1;  // 0 = automatic optimal request count
     std::string performanceHint = "throughput";
     std::int64_t npuTiles = -1;  // -1 = plugin default
+    std::int64_t npuStrategyC = -1;  // -1 = disabled; otherwise temporal C override
     bool npuTurbo = true;
     std::size_t iterations = 20;
     std::size_t warmupIterations = 3;
@@ -22,12 +23,14 @@ enum class SyntheticTuningStage {
     Geometry,
     Execution,
     Npu,
+    NpuStrategy,
 };
 
 SyntheticTuningParameters clampSyntheticTuningParameters(SyntheticTuningParameters parameters);
 
 // Candidates change one coordinate stage at a time. Geometry varies size and
-// layers together; Execution varies requests and hint; Npu varies tiles/turbo.
+// layers together; Execution varies requests and hint; Npu varies tiles/turbo;
+// NpuStrategy optionally varies the experimental temporal C override.
 std::vector<SyntheticTuningParameters> makeSyntheticTuningCandidates(
     const SyntheticTuningParameters& base, const std::string& device,
     bool importedIr, SyntheticTuningStage stage);

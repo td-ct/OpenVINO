@@ -1,6 +1,7 @@
 #include <ovwb/tuner.hpp>
 
 #include <ovwb/json.hpp>
+#include <ovwb/npu_strategy.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -14,13 +15,24 @@ namespace {
 std::string candidateKey(const SyntheticTuningParameters& parameters) {
     return std::to_string(parameters.size) + ":" + std::to_string(parameters.layers) + ":" +
            std::to_string(parameters.requests) + ":" + parameters.performanceHint + ":" +
-           std::to_string(parameters.npuTiles) + ":" + (parameters.npuTurbo ? "1" : "0") + ":" +
+           std::to_string(parameters.npuTiles) + ":" +
+           std::to_string(parameters.npuStrategyC) + ":" + (parameters.npuTurbo ? "1" : "0") + ":" +
            std::to_string(parameters.iterations) + ":" +
            std::to_string(parameters.warmupIterations);
 }
 
 double jsonNumber(const Json& object, const std::string& key, double fallback) {
     return object.contains(key) ? object.at(key).numberValue() : fallback;
+}
+
+std::int64_t jsonInteger(const Json& object, const std::string& key, std::int64_t fallback) {
+    const double number = jsonNumber(object, key, static_cast<double>(fallback));
+    constexpr double int64UpperBound = 9223372036854775808.0;
+    if (!std::isfinite(number) || number < -int64UpperBound || number >= int64UpperBound ||
+        std::trunc(number) != number) {
+        throw std::invalid_argument("Synthetic tuning parameter must be an integer: " + key);
+    }
+    return static_cast<std::int64_t>(number);
 }
 
 }  // namespace
@@ -36,6 +48,13 @@ SyntheticTuningParameters clampSyntheticTuningParameters(SyntheticTuningParamete
         parameters.npuTiles = -1;
     }
     parameters.npuTiles = std::min<std::int64_t>(parameters.npuTiles, 64);
+    if (parameters.npuStrategyC == 0 || parameters.npuStrategyC < -1) {
+        parameters.npuStrategyC = -1;
+    }
+    parameters.npuStrategyC = std::min<std::int64_t>(parameters.npuStrategyC, 1024);
+    if (!isValidNpuStrategyC(parameters.npuStrategyC)) {
+        parameters.npuStrategyC = -1;
+    }
     parameters.iterations = std::clamp<std::size_t>(parameters.iterations, 1, 100000);
     parameters.warmupIterations = std::min<std::size_t>(parameters.warmupIterations, 100000);
     return parameters;
@@ -88,6 +107,12 @@ std::vector<SyntheticTuningParameters> makeSyntheticTuningCandidates(
         for (const bool turbo : {true, false}) {
             auto candidate = clampedBase;
             candidate.npuTurbo = turbo;
+            add(std::move(candidate));
+        }
+    } else if (stage == SyntheticTuningStage::NpuStrategy && device == "NPU") {
+        for (const std::int64_t strategyC : {std::int64_t{-1}, std::int64_t{4}, std::int64_t{8}, std::int64_t{16}}) {
+            auto candidate = clampedBase;
+            candidate.npuStrategyC = strategyC;
             add(std::move(candidate));
         }
     }
@@ -143,6 +168,7 @@ std::string syntheticTuningToJson(const SyntheticTuningParameters& parameters) {
     object.emplace("requests", Json(static_cast<double>(p.requests)));
     object.emplace("performanceHint", Json(p.performanceHint));
     object.emplace("npuTiles", Json(static_cast<double>(p.npuTiles)));
+    object.emplace("npuStrategyC", Json(static_cast<double>(p.npuStrategyC)));
     object.emplace("npuTurbo", Json(p.npuTurbo));
     object.emplace("iterations", Json(static_cast<double>(p.iterations)));
     object.emplace("warmupIterations", Json(static_cast<double>(p.warmupIterations)));
@@ -161,7 +187,8 @@ SyntheticTuningParameters syntheticTuningFromJson(const std::string& text) {
     if (root.contains("performanceHint")) {
         parameters.performanceHint = root.at("performanceHint").stringValue();
     }
-    parameters.npuTiles = static_cast<std::int64_t>(jsonNumber(root, "npuTiles", -1.0));
+    parameters.npuTiles = jsonInteger(root, "npuTiles", -1);
+    parameters.npuStrategyC = jsonInteger(root, "npuStrategyC", -1);
     if (root.contains("npuTurbo")) {
         parameters.npuTurbo = root.at("npuTurbo").boolValue();
     }

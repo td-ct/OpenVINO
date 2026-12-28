@@ -5,6 +5,7 @@
 #include <ovwb/image.hpp>
 #include <ovwb/json.hpp>
 #include <ovwb/model_catalog.hpp>
+#include <ovwb/npu_strategy.hpp>
 #include <ovwb/postprocessing.hpp>
 #include <ovwb/preprocessing.hpp>
 #include <ovwb/results.hpp>
@@ -166,15 +167,129 @@ void testSyntheticTuner() {
     const auto decoded = ovwb::syntheticTuningFromJson(encoded);
     CHECK(decoded.size == base.size && decoded.layers == base.layers);
     CHECK(decoded.requests == base.requests && decoded.performanceHint == base.performanceHint);
+    base.npuStrategyC = 8;
+    const auto strategyEncoded = ovwb::syntheticTuningToJson(base);
+    const auto strategyDecoded = ovwb::syntheticTuningFromJson(strategyEncoded);
+    CHECK(strategyDecoded.npuStrategyC == 8);
+    base.npuStrategyC = -1;
+    const auto strategy = ovwb::makeSyntheticTuningCandidates(
+        base, "NPU", true, ovwb::SyntheticTuningStage::NpuStrategy);
+    CHECK(strategy.size() == 4);
+    CHECK(strategy[0].npuStrategyC == -1 && strategy[1].npuStrategyC == 4 &&
+          strategy[2].npuStrategyC == 8 && strategy[3].npuStrategyC == 16);
+    const auto strategyCpu = ovwb::makeSyntheticTuningCandidates(
+        base, "CPU", true, ovwb::SyntheticTuningStage::NpuStrategy);
+    CHECK(strategyCpu.size() == 1);
     checkThrows([] { (void)ovwb::syntheticTuningFromJson("{broken}"); });
+    checkThrows([] { (void)ovwb::syntheticTuningFromJson(R"({"npuStrategyC":8.5})"); });
+    checkThrows([] { (void)ovwb::syntheticTuningFromJson(R"({"npuTiles":2.5})"); });
     auto clamped = base;
     clamped.size = 0;
     clamped.layers = 1000;
     clamped.requests = 1000;
     clamped.npuTiles = 0;
+    clamped.npuStrategyC = 3;
     clamped = ovwb::clampSyntheticTuningParameters(clamped);
     CHECK(clamped.size == 1 && clamped.layers == 64 && clamped.requests == 64);
     CHECK(clamped.npuTiles == -1);
+    CHECK(clamped.npuStrategyC == -1);
+    clamped.npuStrategyC = 2048;
+    CHECK(ovwb::clampSyntheticTuningParameters(clamped).npuStrategyC == 1024);
+}
+
+void testNpuStrategy() {
+    CHECK(ovwb::isValidNpuStrategyC(-1));
+    CHECK(ovwb::isValidNpuStrategyC(1));
+    CHECK(ovwb::isValidNpuStrategyC(1024));
+    CHECK(!ovwb::isValidNpuStrategyC(0));
+    CHECK(!ovwb::isValidNpuStrategyC(3));
+    CHECK(!ovwb::isValidNpuStrategyC(-2));
+    CHECK(!ovwb::isValidNpuStrategyC(2048));
+
+    const std::string source = R"({
+        "matmul_0": {
+            "layerType": "VPU.NCE.Convolution",
+            "multiClusterStrategy": "SplitOverHeight",
+            "tilingStrategy": {"C": 8, "H": 1, "N": 1, "W": 1},
+            "updatedVFTiling": "False"
+        },
+        "matmul_1": {
+            "layerType": "VPU.NCE.Convolution",
+            "multiClusterStrategy": "SplitOverHeight",
+            "tilingStrategy": {"C": 16, "H": 1, "N": 1, "W": 1}
+        },
+        "convert_0": {
+            "layerType": "VPU.Convert",
+            "multiClusterStrategy": "SplitOverHeight",
+            "tilingStrategy": {"C": 3}
+        }
+    })";
+    const auto update = ovwb::updateNpuStrategyC(source, 4);
+    CHECK(update.baselineC == 8);
+    CHECK(update.modifiedOperations == 2);
+    const auto updated = ovwb::Json::parse(update.json);
+    CHECK(updated.at("matmul_0").at("tilingStrategy").at("C").numberValue() == 4.0);
+    CHECK(updated.at("matmul_1").at("tilingStrategy").at("C").numberValue() == 8.0);
+    CHECK(updated.at("matmul_0").at("multiClusterStrategy").stringValue() == "SplitOverHeight");
+    CHECK(updated.at("matmul_1").at("multiClusterStrategy").stringValue() == "SplitOverHeight");
+    CHECK(updated.at("matmul_0").at("tilingStrategy").at("H").numberValue() == 1.0);
+    CHECK(updated.at("convert_0").at("tilingStrategy").at("C").numberValue() == 3.0);
+
+    const auto larger = ovwb::Json::parse(ovwb::updateNpuStrategyC(source, 16).json);
+    CHECK(larger.at("matmul_0").at("tilingStrategy").at("C").numberValue() == 16.0);
+    CHECK(larger.at("matmul_1").at("tilingStrategy").at("C").numberValue() == 32.0);
+
+    checkThrows([&] { (void)ovwb::updateNpuStrategyC(source, -1); });
+    checkThrows([&] { (void)ovwb::updateNpuStrategyC(source, 3); });
+    checkThrows([] { (void)ovwb::updateNpuStrategyC("{broken}", 8); });
+    checkThrows([] { (void)ovwb::updateNpuStrategyC(R"({"convert":{"layerType":"VPU.Convert"}})", 8); });
+    checkThrows([] {
+        (void)ovwb::updateNpuStrategyC(
+            R"({"matmul":{"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":8.5}}})", 4);
+    });
+    checkThrows([] {
+        (void)ovwb::updateNpuStrategyC(
+            R"({"matmul":{"layerType":"VPU.NCE.Convolution","tilingStrategy":{}}})", 4);
+    });
+    checkThrows([] {
+        (void)ovwb::updateNpuStrategyC(
+            R"({"matmul_0":{"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":1}},"matmul_1":{"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":3}}})", 2);
+    });
+
+    // std::map sorts matmul_10 before matmul_2. The numeric model index,
+    // not that lexical order, selects the baseline operation.
+    const std::string numericOrder = R"({
+        "matmul_2?t_MatMul": {"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":16}},
+        "matmul_10?t_MatMul": {"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":32}}
+    })";
+    const auto numericUpdate = ovwb::updateNpuStrategyC(numericOrder, 8);
+    CHECK(numericUpdate.baselineC == 16);
+    const auto numericJson = ovwb::Json::parse(numericUpdate.json);
+    CHECK(numericJson.at("matmul_2?t_MatMul").at("tilingStrategy").at("C").numberValue() == 8.0);
+    CHECK(numericJson.at("matmul_10?t_MatMul").at("tilingStrategy").at("C").numberValue() == 16.0);
+
+    const std::string lexicalFallback = R"({
+        "z_matmul": {"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":16}},
+        "a_matmul": {"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":32}}
+    })";
+    const auto lexicalUpdate = ovwb::updateNpuStrategyC(lexicalFallback, 16);
+    CHECK(lexicalUpdate.baselineC == 32);
+    const auto lexicalJson = ovwb::Json::parse(lexicalUpdate.json);
+    CHECK(lexicalJson.at("a_matmul").at("tilingStrategy").at("C").numberValue() == 16.0);
+    CHECK(lexicalJson.at("z_matmul").at("tilingStrategy").at("C").numberValue() == 8.0);
+
+    checkThrows([] {
+        (void)ovwb::updateNpuStrategyC(
+            R"({"matmul_0":{"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":32}},"matmul_1":{"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":4}}})", 4);
+    });
+    checkThrows([] {
+        (void)ovwb::updateNpuStrategyC(
+            R"({"matmul_0":{"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":9223372036854775808.0}}})", 8);
+    });
+    checkThrows([] {
+        (void)ovwb::updateNpuStrategyC(
+            R"({"matmul_0":{"layerType":"VPU.NCE.Convolution","tilingStrategy":{"C":0}}})", 8);
+    });
 }
 
 void testSha256() {
@@ -591,6 +706,7 @@ int main() {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"json", testJson},
         {"synthetic tuner", testSyntheticTuner},
+        {"NPU strategy", testNpuStrategy},
         {"sha256", testSha256},
         {"official urls", testOfficialUrls},
         {"manifests", testManifests},

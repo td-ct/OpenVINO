@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <ovwb/image.hpp>
+#include <ovwb/npu_strategy.hpp>
 #include <ovwb/postprocessing.hpp>
 #include <ovwb/preprocessing.hpp>
 #include <ovwb/results.hpp>
@@ -191,6 +192,8 @@ struct Settings {
     std::size_t syntheticRequests = 1;  // 0 = automatic optimal request count
     std::string syntheticPerformanceHint = "throughput";
     std::int64_t syntheticTiles = -1;  // -1 = NPU plugin default
+    std::int64_t syntheticStrategyC = -1;  // -1 = disabled; otherwise experimental C override
+    bool syntheticStrategyLadder = false;  // adds the experimental C stage to auto tuning
     std::string powerScheme;
     bool boostPower = false;
     bool background = false;
@@ -213,6 +216,23 @@ std::string parseSyntheticProfile(const std::string& value) {
         return value;
     }
     throw std::invalid_argument("Invalid synthetic profile (expected manual|peak|decode|auto): " + value);
+}
+
+std::int64_t parseNpuStrategyC(const std::string& value) {
+    if (value == "off") {
+        return -1;
+    }
+    try {
+        std::size_t consumed = 0;
+        const auto parsed = std::stoll(value, &consumed);
+        if (consumed == value.size() && parsed > 0 && isValidNpuStrategyC(parsed)) {
+            return parsed;
+        }
+    } catch (const std::exception&) {
+        // Convert all conversion failures to the same command-line error.
+    }
+    throw std::invalid_argument(
+        "Invalid NPU strategy C (expected off or a positive power of two up to 1024): " + value);
 }
 
 void applySyntheticProfile(Settings& settings, const SyntheticProfileOverrides& overrides) {
@@ -505,6 +525,14 @@ private:
                     throw std::invalid_argument("Invalid NPU tile count: " + value);
                 }
                 settings_.syntheticTiles = parsed;
+            }
+            else if (argument == "--npu-strategy-c") {
+                settings_.syntheticStrategyC = parseNpuStrategyC(requireValue(arguments, i));
+                settings_.syntheticStrategyLadder = false;
+            }
+            else if (argument == "--npu-strategy-ladder") {
+                settings_.syntheticStrategyC = -1;
+                settings_.syntheticStrategyLadder = true;
             }
             else if (argument == "--boost-power") settings_.boostPower = true;
             else if (argument == "--turbo") {
@@ -1011,6 +1039,7 @@ private:
         parameters.requests = settings_.syntheticRequests;
         parameters.performanceHint = settings_.syntheticPerformanceHint;
         parameters.npuTiles = settings_.syntheticTiles;
+        parameters.npuStrategyC = settings_.syntheticStrategyC;
         parameters.npuTurbo = settings_.syntheticTurbo;
         parameters.iterations = settings_.iterations;
         parameters.warmupIterations = settings_.warmupIterations;
@@ -1023,6 +1052,8 @@ private:
         settings.syntheticRequests = parameters.requests;
         settings.syntheticPerformanceHint = parameters.performanceHint;
         settings.syntheticTiles = parameters.npuTiles;
+        settings.syntheticStrategyC = parameters.npuStrategyC;
+        settings.syntheticStrategyLadder = false;
         settings.syntheticTurbo = parameters.npuTurbo;
         settings.iterations = parameters.iterations;
         settings.warmupIterations = parameters.warmupIterations;
@@ -1040,6 +1071,7 @@ private:
         options.npuTurbo = settings.syntheticTurbo;
         options.performanceHint = settings.syntheticPerformanceHint;
         options.npuTiles = settings.syntheticTiles;
+        options.npuStrategyC = settings.syntheticStrategyC;
         options.irPath = settings.syntheticIrPath;
         options.checkPrecision = settings.syntheticCheckPrecision;
         options.checkCpuExecution = settings.syntheticCpuEvidence;
@@ -1107,6 +1139,7 @@ private:
                   << " | requests " << (parameters.requests == 0 ? "auto" : std::to_string(parameters.requests))
                   << " | hint " << parameters.performanceHint
                   << " | tiles " << (parameters.npuTiles < 0 ? "auto" : std::to_string(parameters.npuTiles))
+                  << " | strategy C " << (parameters.npuStrategyC < 0 ? "off" : std::to_string(parameters.npuStrategyC))
                   << " | turbo " << (parameters.npuTurbo ? "on" : "off");
     }
 
@@ -1115,16 +1148,20 @@ private:
         const std::size_t finalIterations = settings_.iterations;
         const std::size_t finalWarmup = settings_.warmupIterations;
         SyntheticTuningParameters best = currentTuningParameters();
-        const std::vector<SyntheticTuningStage> stages{
+        std::vector<SyntheticTuningStage> stages{
             SyntheticTuningStage::Geometry,
             SyntheticTuningStage::Execution,
             SyntheticTuningStage::Npu,
         };
+        if (settings_.syntheticStrategyLadder && device == "NPU") {
+            stages.push_back(SyntheticTuningStage::NpuStrategy);
+        }
         for (const auto stage : stages) {
             if (stage == SyntheticTuningStage::Geometry && importedIr) {
                 continue;
             }
-            if (stage == SyntheticTuningStage::Npu && device != "NPU") {
+            if ((stage == SyntheticTuningStage::Npu || stage == SyntheticTuningStage::NpuStrategy) &&
+                device != "NPU") {
                 continue;
             }
             const auto candidates = makeSyntheticTuningCandidates(best, device, importedIr, stage);
@@ -1200,8 +1237,10 @@ private:
             Settings finalSettings = settings_;
             applyTuningParameters(finalSettings, best);
             auto options = makeSyntheticOptions(finalSettings);
-            options.checkPrecision = settings_.syntheticCheckPrecision;
-            options.checkCpuExecution = settings_.syntheticCpuEvidence;
+            // Final scores use the same profiling-off conditions as the search.
+            // Evidence profiling remains available in the subsequent S run.
+            options.checkPrecision = false;
+            options.checkCpuExecution = false;
             try {
                 const auto results = win::runSyntheticInt8PeakTest({device}, {best.size}, options);
                 if (!results.empty() && results.front().success && results.front().achievedTops > 0.0) {
@@ -1228,6 +1267,14 @@ private:
     void runAutoTune() {
         auto engine = ensureEngine();
         const auto devices = resolveSyntheticDevices(*engine);
+        if (settings_.syntheticStrategyC > 0 &&
+            (devices.size() != 1 || devices.front() != "NPU")) {
+            throw std::invalid_argument("NPU strategy C requires --device NPU");
+        }
+        if (settings_.syntheticStrategyLadder &&
+            std::find(devices.begin(), devices.end(), "NPU") == devices.end()) {
+            throw std::invalid_argument("--npu-strategy-ladder requires the NPU device");
+        }
         const bool importedIr = !settings_.syntheticIrPath.empty();
         if (importedIr && settings_.syntheticSweepSelected) {
             throw std::invalid_argument("IR import requires a single static model; disable Sweep before auto tuning");
@@ -1238,7 +1285,7 @@ private:
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
         std::cout << "Auto tuning synthetic parameters | devices: " << devices.size()
-                  << " | search repetitions: 3 | final repetitions: 3\n";
+                  << " | search repetitions: 3 | final repetitions: 3 | scoring profiling: off\n";
         for (const auto& device : devices) {
             std::cout << "Auto tuning " << device << '\n';
             const auto best = tuneSyntheticDevice(device);
@@ -1249,8 +1296,10 @@ private:
             }
         }
         settings_.syntheticProfile = "auto";
-        std::cout << "Auto tuning complete. Press S for the tuned synthetic benchmark; "
-                     "menu L can select manual/peak/decode to leave auto mode.\n";
+        settings_.syntheticStrategyLadder = false;
+        std::cout << "Auto tuning complete. Use menu S or --profile auto for the tuned synthetic benchmark; "
+                     "menu L can select manual/peak/decode to leave auto mode. "
+                     "Precision/CPU evidence is excluded from tuning scores and applied by S when enabled.\n";
     }
 
     void runTunedSynthetic(const std::vector<std::string>& devices) {
@@ -1282,9 +1331,18 @@ private:
     void runSynthetic() {
         auto engine = ensureEngine();
         const auto devices = resolveSyntheticDevices(*engine);
+        if (settings_.syntheticStrategyLadder) {
+            throw std::invalid_argument(
+                "The NPU strategy C ladder is an auto-tuning option. Run menu A/--auto-tune first, "
+                "or select one run with --npu-strategy-c off|N.");
+        }
         if (settings_.syntheticProfile == "auto" && !runningTunedDevice_) {
             runTunedSynthetic(devices);
             return;
+        }
+        if (settings_.syntheticStrategyC > 0 &&
+            (devices.size() != 1 || devices.front() != "NPU")) {
+            throw std::invalid_argument("NPU strategy C requires --device NPU");
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
         const bool irImport = !settings_.syntheticIrPath.empty();
@@ -1331,7 +1389,11 @@ private:
                       << " | NPU tiles: ";
             if (settings_.syntheticTiles < 0) std::cout << "auto";
             else std::cout << settings_.syntheticTiles;
-            std::cout << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off")
+            std::cout << " | NPU strategy C: ";
+            if (settings_.syntheticStrategyC < 0) std::cout << "off";
+            else std::cout << settings_.syntheticStrategyC << " (experimental)";
+            std::cout << " | strategy ladder: " << (settings_.syntheticStrategyLadder ? "on (A only)" : "off")
+                      << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off")
                       << " | precision check: " << (settings_.syntheticCheckPrecision ? "on" : "off")
                       << " | CPU evidence: " << (settings_.syntheticCpuEvidence ? "on" : "off")
                       << " | memory limit: ";
@@ -1379,6 +1441,12 @@ private:
             }
             if (result.int8ExecutionVerified) {
                 std::cout << " | INT8 DPU inputs verified";
+            }
+            if (!result.npuClusterEvidence.empty()) {
+                std::cout << " | " << result.npuClusterEvidence;
+            }
+            if (result.strategyOutputVerified) {
+                std::cout << " | strategy output bit-identical to baseline";
             }
             if (!result.cpuExecutionEvidence.empty()) {
                 std::cout << " | " << result.cpuExecutionEvidence;
@@ -1488,7 +1556,7 @@ private:
                          "[N] NPU background/delay and turbo (turbo currently "
                          << (settings_.syntheticTurbo ? "on" : "off") << ")\n"
                          "[9] Synthetic sweep/size options\n"
-                         "[L] Synthetic profile/tower/request/IR options\n"
+                         "[L] Synthetic profile/tower/request/IR/strategy options\n"
                          "[P] Show/switch power scheme\n"
                          "[T] Toggle power boost for runs (currently "
                          << (settings_.boostPower ? "on" : "off") << ")\n"
@@ -1631,6 +1699,26 @@ private:
                             settings_.syntheticTiles = parsed;
                         }
                     }
+                    std::cout << "Experimental NPU strategy C (off or power of two) [";
+                    if (settings_.syntheticStrategyC < 0) std::cout << "off";
+                    else std::cout << settings_.syntheticStrategyC;
+                    std::cout << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (!value.empty()) {
+                        settings_.syntheticStrategyC = parseNpuStrategyC(value);
+                        settings_.syntheticStrategyLadder = false;
+                    }
+                    std::cout << "NPU strategy C ladder for auto tuning (on/off) ["
+                              << (settings_.syntheticStrategyLadder ? "on" : "off") << "]: " << std::flush;
+                    std::getline(std::cin, value);
+                    if (value == "on") {
+                        settings_.syntheticStrategyLadder = true;
+                        settings_.syntheticStrategyC = -1;
+                    } else if (value == "off") {
+                        settings_.syntheticStrategyLadder = false;
+                    } else if (!value.empty()) {
+                        throw std::invalid_argument("Invalid strategy ladder value (expected on|off): " + value);
+                    }
                     std::cout << "NNCF IR XML (path or none) [";
                     if (settings_.syntheticIrPath.empty()) std::cout << "none";
                     else std::cout << settings_.syntheticIrPath.string();
@@ -1706,12 +1794,14 @@ private:
                      "              [--profile manual|peak|decode|auto] [--memory-limit-mb 4096]\n"
                      "              [--iterations 20] [--warmup 3] [--turbo on|off] [--boost-power]\n"
                      "              [--layers 1] [--requests 1|auto] [--hint throughput|latency]\n"
-                     "              [--tiles N] [--synthetic-ir model.xml --ir-shape MxKxN]\n"
+                     "              [--tiles N] [--npu-strategy-c off|N]\n"
+                     "              [--synthetic-ir model.xml --ir-shape MxKxN]\n"
                      "              [--check-precision|--no-precision-check]\n"
                      "              [--cpu-evidence|--no-cpu-evidence]\n"
                      "Auto tuning (menu A, then S):\n"
                      "  --auto-tune [--device all|CPU|GPU|NPU] [--synthetic-ir model.xml]\n"
                      "              [--memory-limit-mb 4096] [--iterations 20] [--warmup 3]\n"
+                     "              [--npu-strategy-ladder]\n"
                      "External tools (optional, nothing installed automatically):\n"
                      "  --external-tools\n"
                      "  --benchdnn [--size 1024] [--boost-power]\n"
@@ -1740,16 +1830,29 @@ private:
                      "--auto-tune (menu A) searches size/layers, requests/hint and NPU\n"
                      "tiles/turbo sequentially with three-repeat medians, validates the\n"
                      "winner at full length, and saves one JSON profile per device under\n"
-                     "dataRoot/config. --profile auto (or A followed by S) uses those\n"
+                     "dataRoot/config. Search and final scores exclude precision/CPU profiling\n"
+                     "so their conditions match; S applies the enabled evidence options separately.\n"
+                     "--profile auto (or A followed by S) uses those\n"
                      "saved per-device settings; manual/peak/decode leave auto mode.\n"
+                     "--npu-strategy-c off|N enables an experimental, model/shape-specific\n"
+                     "NPU compiler strategy override for one run (default off). N must be a\n"
+                     "power of two up to 1024. The app writes a baseline strategy JSON, scales\n"
+                     "MatMul temporal C values, recompiles, and requires bit-identical output\n"
+                     "before measuring. It does not hardcode C=8 or promise linear tile scaling.\n"
+                     "--npu-strategy-ladder adds off/4/8/16 to menu A/--auto-tune only; it is\n"
+                     "rejected for a direct S run. After tuning, S uses the saved winner.\n"
+                     "Strategy JSON and NPU_COMPILATION_MODE_PARAMS are experimental; manual\n"
+                     "strategies can fail CMX allocation or compilation. Active DPU clusters\n"
+                     "are reported from task profiling when precision checking is enabled.\n"
                      "--layers N chains N static MatMuls (1..64, default 1).\n"
                      "--synthetic-ir imports one static quantized OpenVINO IR (XML and\n"
                      "matching BIN). --ir-shape MxKxN and --layers must match the model:\n"
                      "input [M,K], output [M,N]. One IR per run; explicit --sweep or\n"
                      "--full-sweep with IR is rejected. Use one run per static IR for a ladder.\n"
-                     "--check-precision (default for imported NPU IR) enables profiling and\n"
-                     "reports DPU input tensor types from a temporary task profile;\n"
-                     "--no-precision-check avoids profiling overhead for a maximum run.\n"
+                     "--check-precision enables profiling for imported NPU IR and strategy-C\n"
+                     "runs, reporting DPU input tensor types and active DPU cluster PIDs from\n"
+                     "a temporary task profile; --no-precision-check avoids this overhead and\n"
+                     "also omits cluster evidence. Profiling can change DMA/CMX behavior.\n"
                      "--cpu-evidence enables opt-in CPU PERF_COUNT profiling and reports\n"
                      "AMX INT8, VNNI INT8, other INT8, mixed/ambiguous and floating\n"
                      "exec_type counts; mixed markers never unlock the INT8 peak gate;\n"

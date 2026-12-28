@@ -83,6 +83,7 @@ struct SyntheticPeakOptions {
     bool npuTurbo = true;
     std::string performanceHint = "throughput";  // throughput | latency
     std::int64_t npuTiles = -1;   // -1 = plugin default; otherwise NPU_TILES
+    std::int64_t npuStrategyC = -1;  // -1 = disabled; otherwise experimental temporal C override
     std::filesystem::path irPath;  // optional static quantized OpenVINO IR; empty = generated graph
     bool checkPrecision = true;   // imported NPU IR: collect profiling evidence (may add overhead)
     bool checkCpuExecution = false;  // CPU: collect exec_type evidence (opt-in, may add overhead)
@@ -102,6 +103,10 @@ struct SyntheticPeakResult {
     bool plainInt8Graph = false;       // plain i8 operands, not proof of plugin execution precision
     bool int8ExecutionVerified = false;  // task-profile INT8 evidence for every profiled MatMul DPU task
     std::string precisionEvidence;     // profiling summary; empty when unavailable
+    std::int64_t npuStrategyC = -1;   // strategy C used for this result; -1 = disabled
+    std::size_t npuActiveClusters = 0;  // distinct DPU cluster PIDs in MatMul task profile
+    std::string npuClusterEvidence;   // active cluster names/PIDs; empty when unavailable
+    bool strategyOutputVerified = false;  // custom strategy output is byte-identical to baseline
     std::string cpuExecutionEvidence;  // CPU MatMul exec_type classification; empty when not requested
     bool cpuInt8ExecutionVerified = false;  // all profiled CPU MatMuls report INT8 exec_type
     bool cpuAmxExecutionVerified = false;   // all profiled CPU MatMuls report AMX INT8 exec_type
