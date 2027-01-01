@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <ovwb/benchmark.hpp>
@@ -39,15 +40,45 @@ struct HardwareInfo {
     std::string cpuVendor;
     unsigned physicalCores = 0;
     unsigned logicalProcessors = 0;
+    unsigned performanceCores = 0;  // EfficiencyClass 0 (P-cores)
+    unsigned efficiencyCores = 0;   // EfficiencyClass > 0 (E/LP-E cores; the API does not separate E from LP-E)
+    std::uint64_t performanceCoreMask = 0;  // logical processors of class-0 cores, processor group 0
     std::map<unsigned, unsigned> efficiencyClasses;  // efficiency class -> core count
     unsigned approxMHz = 0;
     std::vector<CacheInfo> caches;
     std::vector<GpuInfo> gpus;
     std::vector<std::string> npuNames;
     std::vector<std::string> npuHardwareIds;
+    // CPUID ISA features (hardware capability, not OS enablement).
+    bool cpuHybrid = false;     // leaf 7.0 EDX bit 15
+    bool avx2 = false;          // leaf 7.0 EBX bit 5
+    bool avxVnni = false;       // leaf 7.1 EAX bit 4 (256-bit VNNI)
+    bool avxVnniInt8 = false;   // leaf 7.1 EDX bit 4
+    bool avx512f = false;       // leaf 7.0 EBX bit 16
+    bool avx512Vnni = false;    // leaf 7.0 ECX bit 11
+    bool avx512Bf16 = false;    // leaf 7.1 EAX bit 5
+    bool amxBf16 = false;       // leaf 7.0 EDX bit 22
+    bool amxTile = false;       // leaf 7.0 EDX bit 24
+    bool amxInt8 = false;       // leaf 7.0 EDX bit 25
+    // XCR0 OS enablement, read via XGETBV (guarded by CPUID.1:ECX.OSXSAVE);
+    // oneDNN checks the same bits at runtime before using AVX/AVX-512/AMX.
+    bool osAvx = false;         // XCR0[2:1] == 0b11
+    bool osAvx512 = false;      // XCR0[7:5] == 0b111
+    bool osAmx = false;         // XCR0[18:17] == 0b11
 };
 
 HardwareInfo queryHardwareInfo();
+
+// Restricts the process affinity mask to performance-class (P) cores.
+// Returns the previous mask on success, 0 when nothing was changed
+// (no hybrid topology, no class-0 cores, or API failure). Child processes
+// inherit the restricted mask.
+std::uint64_t limitProcessAffinityToPerformanceCores();
+bool restoreProcessAffinity(std::uint64_t previousMask);
+
+// Sets (or clears, when value is empty) a process environment variable.
+// Must happen before the OpenVINO/oneDNN DLLs load to affect ISA dispatch.
+void setProcessEnvironment(const std::string& name, const std::string& value);
 
 struct ExternalToolStatus {
     std::string name;
@@ -85,9 +116,22 @@ struct SyntheticPeakOptions {
     std::int64_t npuTiles = -1;   // -1 = plugin default; otherwise NPU_TILES
     std::int64_t npuStrategyC = -1;  // -1 = disabled; otherwise experimental temporal C override
     std::filesystem::path irPath;  // optional static quantized OpenVINO IR; empty = generated graph
-    bool checkPrecision = true;   // imported NPU IR: collect profiling evidence (may add overhead)
+    // Generated-graph variant: auto (device default), plain (dense i8), fq
+    // (FakeQuantize-annotated), qdq (fq plus NPU QDQ/dynamic-quantization
+    // compiler properties). QuantizeLinear/DequantizeLinear ops are not part
+    // of the public OpenVINO 2026.3 API, so "qdq" reuses the FQ graph, which
+    // the NPU compiler fuses into INT8 DPU tasks (verified via task profiling).
+    std::string graphMode = "auto";  // auto | plain | fq | qdq
+    // Raw NPU_COMPILATION_MODE_PARAMS string (experimental, e.g.
+    // "optimization-level=2"); merged with strategy-C flags when both are set.
+    std::string npuCompilationParams;
+    bool checkPrecision = true;   // imported NPU IR / strategy C: collect profiling evidence (may add overhead)
+    bool checkPrecisionGenerated = false;  // generated NPU graphs: task profiling evidence (opt-in; profiling changes DMA/CMX behavior)
     bool checkCpuExecution = false;  // CPU: collect exec_type evidence (opt-in, may add overhead)
-    std::uint64_t m = 0;          // imported IR dimensions; MxK input, KxN weights
+    // Effective MatMul dimensions MxKxN. For imported IR these must match the
+    // model; for generated graphs m>0 selects a rectangular tower (chaining
+    // layers>1 requires k==n), otherwise square towers of the given size run.
+    std::uint64_t m = 0;
     std::uint64_t n = 0;
     std::uint64_t k = 0;
 };
@@ -111,6 +155,7 @@ struct SyntheticPeakResult {
     bool cpuInt8ExecutionVerified = false;  // all profiled CPU MatMuls report INT8 exec_type
     bool cpuAmxExecutionVerified = false;   // all profiled CPU MatMuls report AMX INT8 exec_type
     std::string telemetry;            // device telemetry explicitly available from the plugin
+    std::string engineUtilization;   // streams/threads (CPU), EU count (GPU), tiles (NPU)
     bool success = false;
     std::string error;
     std::string executionNote;  // which graph variant was executed
@@ -125,13 +170,19 @@ struct SyntheticPeakResult {
     double checksum = 0.0;       // sum of output values, 0 when not computed
 };
 
-// Runs a generated dense MatMul tower (M=N=K=size) for every device/size pair,
-// or one validated static imported IR per device when options.irPath is set.
+// Runs a generated dense MatMul tower (M=N=K=size, or rectangular MxKxN when
+// options.m/k/n are set) for every device/size pair, or one validated static
+// imported IR per device when options.irPath is set.
 // Reports achieved TOPS next to the INT8 peak the device reports via DEVICE_GOPS.
 // Results are ordered device-major, then size.
 std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std::string>& devices,
                                                           const std::vector<std::uint64_t>& sizes,
                                                           const SyntheticPeakOptions& options);
+
+// RANGE_FOR_ASYNC_INFER_REQUESTS as (min, max, step); {0,0,0} when the device
+// does not report it. String-based property access keeps this translation unit
+// free of inline Any::as<T> throw paths (DELAYLOAD linking).
+std::tuple<unsigned, unsigned, unsigned> queryAsyncRequestRange(const std::string& device);
 
 class WinHttpDownloader final : public IDownloader {
 public:

@@ -35,6 +35,18 @@ std::vector<SyntheticTuningParameters> makeSyntheticTuningCandidates(
     const SyntheticTuningParameters& base, const std::string& device,
     bool importedIr, SyntheticTuningStage stage);
 
+// Extreme "Intel-optimal" ladder for the two-part synthetic benchmark.
+// Varies size/layers/requests aggressively per device (geometry is fixed
+// for imported IR); NPU combines tiles with sizes and layer counts (measured
+// on Core Ultra 7 355: tiles pay off only at large sizes, layer towers add
+// pipeline depth) and, when opted in, the experimental temporal C override.
+// maxRequests comes from RANGE_FOR_ASYNC_INFER_REQUESTS (0 = not reported).
+// Every legitimate lever is tried; the caller measures each candidate and
+// keeps the best.
+std::vector<SyntheticTuningParameters> makeSyntheticOptimalCandidates(
+    const SyntheticTuningParameters& base, const std::string& device,
+    bool importedIr, bool npuStrategyLadder, std::size_t maxRequests);
+
 double medianOf(std::vector<double> samples);
 
 // Returns the index of the highest finite positive score. Failed candidates

@@ -12,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <cctype>
+#include <conio.h>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -19,12 +20,14 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <ovwb/image.hpp>
+#include <ovwb/json.hpp>
 #include <ovwb/npu_strategy.hpp>
 #include <ovwb/postprocessing.hpp>
 #include <ovwb/preprocessing.hpp>
@@ -48,6 +51,43 @@ std::filesystem::path moduleDirectory() {
     return std::filesystem::path(std::wstring(buffer.data(), size)).parent_path();
 }
 
+std::filesystem::path modulePath() {
+    std::array<wchar_t, 32768> buffer{};
+    const DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (size == 0 || size >= buffer.size()) {
+        throw std::runtime_error("Cannot determine application path");
+    }
+    return std::filesystem::path(std::wstring(buffer.data(), size));
+}
+
+std::string formatLocalSystemTime(const SYSTEMTIME& time) {
+    std::ostringstream out;
+    out << std::setfill('0') << std::setw(4) << time.wYear << '-' << std::setw(2) << time.wMonth << '-'
+        << std::setw(2) << time.wDay << ' ' << std::setw(2) << time.wHour << ':' << std::setw(2)
+        << time.wMinute << ':' << std::setw(2) << time.wSecond;
+    return out.str();
+}
+
+std::string currentLocalTimeString() {
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    return formatLocalSystemTime(time);
+}
+
+std::string formatFileModificationTime(const std::filesystem::path& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.wstring().c_str(), GetFileExInfoStandard, &data)) {
+        return {};
+    }
+    FILETIME local{};
+    SYSTEMTIME time{};
+    if (!FileTimeToLocalFileTime(&data.ftLastWriteTime, &local) ||
+        !FileTimeToSystemTime(&local, &time)) {
+        return {};
+    }
+    return formatLocalSystemTime(time);
+}
+
 std::filesystem::path defaultDataRoot() {
     PWSTR knownPath = nullptr;
     const HRESULT result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &knownPath);
@@ -57,6 +97,84 @@ std::filesystem::path defaultDataRoot() {
     std::filesystem::path root(knownPath);
     CoTaskMemFree(knownPath);
     return root / L"OpenVINOWorkbench";
+}
+
+// "0" or ESC (possibly followed by escape-sequence bytes) leaves the current
+// submenu without applying its entries; in the main menu it quits.
+bool isBackInput(const std::string& value) {
+    return value == "0" || (!value.empty() && value.front() == '\x1b');
+}
+
+// True when stdin is an interactive console (single-key menu input without
+// Enter); false when stdin is redirected (pipe/file), where line-based input
+// is kept so scripted runs keep working.
+bool consoleInputActive() {
+    static const bool active = GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_CHAR;
+    return active;
+}
+
+// Reads one key without Enter. Returns "" for Enter/no-op keys, "\x1b" for
+// ESC, otherwise the single character (echoed with a newline). Consumes
+// extended-key prefixes (arrows/F-keys) and one immediately following
+// carriage return (habitual Enter after a menu key); other typed-ahead input
+// is pushed back.
+std::string readConsoleKey() {
+    const int c = _getch();
+    if (c == 0 || c == 0xE0) {
+        (void)_getch();
+        return std::string();
+    }
+    if (c == '\r' || c == '\n' || c == 26) {
+        return std::string();
+    }
+    if (c == 27) {
+        std::cout << "ESC\n";
+        return std::string(1, '\x1b');
+    }
+    if (_kbhit()) {
+        const int next = _getch();
+        if (next != '\r' && next != '\n') {
+            _ungetch(next);
+        }
+    }
+    std::cout << static_cast<char>(c) << '\n';
+    return std::string(1, static_cast<char>(c));
+}
+
+// Line editor for text prompts in console mode: echo, backspace, Enter
+// finishes, ESC returns "\x1b" (back), Ctrl+Z returns false (EOF).
+bool readConsoleLine(std::string& out) {
+    out.clear();
+    while (true) {
+        const int c = _getch();
+        if (c == '\r' || c == '\n') {
+            std::cout << '\n';
+            return true;
+        }
+        if (c == 27) {
+            std::cout << "ESC\n";
+            out = std::string(1, '\x1b');
+            return true;
+        }
+        if (c == 26) {
+            return false;
+        }
+        if (c == 0 || c == 0xE0) {
+            (void)_getch();
+            continue;
+        }
+        if (c == 8 || c == 127) {
+            if (!out.empty()) {
+                out.pop_back();
+                std::cout << "\b \b" << std::flush;
+            }
+            continue;
+        }
+        if (c >= 32) {
+            out.push_back(static_cast<char>(c));
+            std::cout << static_cast<char>(c) << std::flush;
+        }
+    }
 }
 
 std::size_t parseSize(const std::string& value, bool allowZero = false) {
@@ -178,7 +296,11 @@ struct Settings {
     std::uint64_t syntheticSize = 4096;
     bool syntheticSizeExplicit = false;
     std::filesystem::path syntheticIrPath;
+    std::string syntheticGraph = "auto";  // auto | plain | fq | qdq
+    std::array<std::uint64_t, 3> syntheticGenShape{0, 0, 0};  // generated rectangular MxKxN; 0 = square
+    std::string syntheticNpuCompilationParams;  // raw NPU_COMPILATION_MODE_PARAMS (experimental)
     bool syntheticCheckPrecision = true;
+    bool syntheticNpuEvidence = false;  // task profiling for generated NPU graphs (opt-in)
     bool syntheticCpuEvidence = false;
     std::array<std::uint64_t, 3> syntheticIrShape{0, 0, 0};  // M, K, N
     std::string syntheticDevice = "all";
@@ -194,8 +316,14 @@ struct Settings {
     std::int64_t syntheticTiles = -1;  // -1 = NPU plugin default
     std::int64_t syntheticStrategyC = -1;  // -1 = disabled; otherwise experimental C override
     bool syntheticStrategyLadder = false;  // adds the experimental C stage to auto tuning
+    bool syntheticTwoPart = false;         // --two-part: realistic + Intel-optimal parts
+    bool forceTune = false;                // --force: overwrite existing tuned profiles
+    std::uint64_t tuneTimeoutSeconds = 300;  // --tune-timeout-sec: per isolated measurement
     std::string powerScheme;
     bool boostPower = false;
+    bool cpuAffinityPerformanceOnly = false;  // --cpu-affinity p-cores: restrict runs to P-cores
+    std::string onednnIsaCap;                 // --onednn-isa: ONEDNN_MAX_CPU_ISA cap (empty = auto/best)
+    bool onednnVerbose = false;               // --onednn-verbose: ONEDNN_VERBOSE=1
     bool background = false;
     bool imageSelected = false;
     std::chrono::milliseconds backgroundDelay{0};
@@ -294,6 +422,14 @@ long double estimateSyntheticGraphBytes(const Settings& settings, std::uint64_t 
     }
     // Four bytes per weight is conservative for the plain-i8 CPU/GPU graph and
     // matches the FP32 constants in the generated NPU FQ fallback graph.
+    if (settings.syntheticGenShape[0] > 0) {
+        // Rectangular generated tower: weights [K,N] per layer plus input [M,K].
+        return 4.0L * static_cast<long double>(settings.syntheticGenShape[1]) *
+               static_cast<long double>(settings.syntheticGenShape[2]) *
+               static_cast<long double>(settings.syntheticLayers) +
+               4.0L * static_cast<long double>(settings.syntheticGenShape[0]) *
+               static_cast<long double>(settings.syntheticGenShape[1]);
+    }
     return 4.0L * static_cast<long double>(size) * static_cast<long double>(size) *
            static_cast<long double>(settings.syntheticLayers);
 }
@@ -364,6 +500,33 @@ private:
     bool active_ = false;
 };
 
+// Restricts benchmark runs to performance-class (P) cores when enabled.
+// Child processes (isolated tuning workers) inherit the restricted mask.
+class ProcessAffinityGuard {
+public:
+    explicit ProcessAffinityGuard(bool performanceCoresOnly) {
+        if (!performanceCoresOnly) {
+            return;
+        }
+        previousMask_ = win::limitProcessAffinityToPerformanceCores();
+        if (previousMask_ != 0) {
+            std::cout << "CPU affinity: performance cores only (restored after this run)\n";
+        } else {
+            std::cout << "CPU affinity: no hybrid P/E topology detected, continuing with all cores\n";
+        }
+    }
+    ~ProcessAffinityGuard() {
+        if (previousMask_ != 0) {
+            win::restoreProcessAffinity(previousMask_);
+        }
+    }
+    ProcessAffinityGuard(const ProcessAffinityGuard&) = delete;
+    ProcessAffinityGuard& operator=(const ProcessAffinityGuard&) = delete;
+
+private:
+    std::uint64_t previousMask_ = 0;
+};
+
 class Application {
 public:
     int run(const std::vector<std::string>& arguments) {
@@ -391,7 +554,13 @@ public:
         } else if (settings_.command == "image-benchmark") {
             runBenchmark();
         } else if (settings_.command == "synthetic-benchmark") {
-            runSynthetic();
+            if (settings_.syntheticTwoPart) {
+                runSyntheticTwoPart();
+            } else {
+                runSynthetic();
+            }
+        } else if (settings_.command == "synthetic-worker") {
+            return runSyntheticWorker();
         } else if (settings_.command == "auto-tune") {
             runAutoTune();
         } else if (settings_.command == "external-tools") {
@@ -415,6 +584,8 @@ private:
     mutable std::string runtimeKey_;
     std::map<std::string, SyntheticTuningParameters> tunedSynthetic_;
     bool runningTunedDevice_ = false;
+    bool collectSyntheticResults_ = false;
+    std::vector<win::SyntheticPeakResult> collectedSyntheticResults_;
 
     void setCommand(const std::string& command) {
         if (settings_.command != "interactive") {
@@ -441,6 +612,17 @@ private:
             else if (argument == "--benchmark" || argument == "--image-benchmark") setCommand("image-benchmark");
             else if (argument == "--synthetic" || argument == "--synthetic-benchmark") setCommand("synthetic-benchmark");
             else if (argument == "--auto-tune") setCommand("auto-tune");
+            else if (argument == "--synthetic-worker") setCommand("synthetic-worker");  // internal, see runSyntheticWorker
+            else if (argument == "--two-part") {
+                settings_.syntheticTwoPart = true;
+                if (settings_.command == "interactive") {
+                    setCommand("synthetic-benchmark");
+                }
+            }
+            else if (argument == "--force") settings_.forceTune = true;
+            else if (argument == "--tune-timeout-sec") {
+                settings_.tuneTimeoutSeconds = parseSize(requireValue(arguments, i));
+            }
             else if (argument == "--external-tools") setCommand("external-tools");
             else if (argument == "--benchdnn") setCommand("benchdnn");
             else if (argument == "--power-scheme") {
@@ -494,8 +676,28 @@ private:
                 profileOverrides.sweep = true;
             }
             else if (argument == "--synthetic-ir") settings_.syntheticIrPath = pathFromUtf8(requireValue(arguments, i));
+            else if (argument == "--graph") {
+                const std::string value = requireValue(arguments, i);
+                if (value != "auto" && value != "plain" && value != "fq" && value != "qdq") {
+                    throw std::invalid_argument("Invalid graph mode (expected auto|plain|fq|qdq): " + value);
+                }
+                settings_.syntheticGraph = value;
+            }
+            else if (argument == "--shape") {
+                settings_.syntheticGenShape = parseIrShape(requireValue(arguments, i));
+                settings_.syntheticSize = settings_.syntheticGenShape[0];
+                settings_.syntheticSizeExplicit = true;
+                settings_.syntheticSweep = false;
+                settings_.syntheticSweepSelected = false;
+                settings_.syntheticFullSweep = false;
+            }
+            else if (argument == "--npu-compilation-params") {
+                settings_.syntheticNpuCompilationParams = requireValue(arguments, i);
+            }
             else if (argument == "--check-precision") settings_.syntheticCheckPrecision = true;
             else if (argument == "--no-precision-check") settings_.syntheticCheckPrecision = false;
+            else if (argument == "--npu-evidence") settings_.syntheticNpuEvidence = true;
+            else if (argument == "--no-npu-evidence") settings_.syntheticNpuEvidence = false;
             else if (argument == "--cpu-evidence") settings_.syntheticCpuEvidence = true;
             else if (argument == "--no-cpu-evidence") settings_.syntheticCpuEvidence = false;
             else if (argument == "--ir-shape") settings_.syntheticIrShape = parseIrShape(requireValue(arguments, i));
@@ -535,6 +737,14 @@ private:
                 settings_.syntheticStrategyLadder = true;
             }
             else if (argument == "--boost-power") settings_.boostPower = true;
+            else if (argument == "--cpu-affinity") {
+                const std::string value = requireValue(arguments, i);
+                if (value == "all") settings_.cpuAffinityPerformanceOnly = false;
+                else if (value == "p-cores") settings_.cpuAffinityPerformanceOnly = true;
+                else throw std::invalid_argument("Invalid CPU affinity (expected all|p-cores): " + value);
+            }
+            else if (argument == "--onednn-isa") settings_.onednnIsaCap = requireValue(arguments, i);
+            else if (argument == "--onednn-verbose") settings_.onednnVerbose = true;
             else if (argument == "--turbo") {
                 const std::string value = requireValue(arguments, i);
                 if (value == "on" || value == "true" || value == "1") settings_.syntheticTurbo = true;
@@ -548,6 +758,11 @@ private:
                 settings_.background = true;
             } else if (argument == "--output") settings_.outputPrefix = pathFromUtf8(requireValue(arguments, i));
             else throw std::invalid_argument("Unknown argument: " + argument);
+        }
+        if (!settings_.syntheticIrPath.empty() && settings_.syntheticGenShape[0] > 0) {
+            throw std::invalid_argument(
+                "--shape (generated tower) and --synthetic-ir (imported IR) are mutually exclusive; "
+                "use --ir-shape for imported IR");
         }
         applySyntheticProfile(settings_, profileOverrides);
     }
@@ -601,10 +816,47 @@ private:
         throw std::out_of_range("Unknown dependency: " + id);
     }
 
+    // Single-key menu/choice input: one keypress without Enter on a console,
+    // whole line when stdin is redirected. EOF maps to ESC (back/quit).
+    std::string readMenuKey() const {
+        if (consoleInputActive()) {
+            return readConsoleKey();
+        }
+        std::string line;
+        if (!std::getline(std::cin, line)) {
+            return std::string(1, '\x1b');
+        }
+        return line;
+    }
+
+    // Text prompt input: line editor with echo on a console, getline when
+    // redirected. EOF/Ctrl+Z maps to ESC (back).
+    std::string readTextLine() const {
+        if (consoleInputActive()) {
+            std::string line;
+            if (!readConsoleLine(line)) {
+                return std::string(1, '\x1b');
+            }
+            return line;
+        }
+        std::string line;
+        if (!std::getline(std::cin, line)) {
+            return std::string(1, '\x1b');
+        }
+        return line;
+    }
+
     bool confirm(const std::string& message) const {
-        std::cout << message << " [y/N] " << std::flush;
+        std::cout << message << " [y/N, 0/ESC = nein] " << std::flush;
+        if (consoleInputActive()) {
+            const std::string key = readConsoleKey();
+            return key == "y" || key == "Y" || key == "j" || key == "J";
+        }
         std::string answer;
         if (!std::getline(std::cin, answer)) {
+            return false;
+        }
+        if (isBackInput(answer)) {
             return false;
         }
         std::transform(answer.begin(), answer.end(), answer.begin(), [](unsigned char c) {
@@ -614,6 +866,15 @@ private:
     }
 
     std::unique_ptr<IInferenceEngine> ensureEngine() const {
+        // ISA dispatch environment must be set before the OpenVINO/oneDNN DLLs
+        // load. Empty values leave the process environment untouched so worker
+        // subprocesses keep the configuration they inherited.
+        if (!settings_.onednnIsaCap.empty()) {
+            win::setProcessEnvironment("ONEDNN_MAX_CPU_ISA", settings_.onednnIsaCap);
+        }
+        if (settings_.onednnVerbose) {
+            win::setProcessEnvironment("ONEDNN_VERBOSE", "1");
+        }
         std::string expectedVersion;
         std::string key = "system";
         if (!settings_.runtimeRoot.empty()) {
@@ -699,7 +960,10 @@ private:
         }
         std::cout << '\n';
         std::cout << "    cores: " << hardware.physicalCores << " physical / " << hardware.logicalProcessors << " logical";
-        if (hardware.efficiencyClasses.size() > 1) {
+        if (hardware.performanceCores > 0 || hardware.efficiencyCores > 0) {
+            std::cout << " | " << hardware.performanceCores << " P-cores + "
+                      << hardware.efficiencyCores << " E/LP-E cores (EfficiencyClass; E und LP-E nicht unterscheidbar)";
+        } else if (hardware.efficiencyClasses.size() > 1) {
             std::cout << " (efficiency classes:";
             for (const auto& [role, count] : hardware.efficiencyClasses) {
                 std::cout << " " << role << "=" << count;
@@ -710,6 +974,23 @@ private:
         if (hardware.approxMHz > 0) {
             std::cout << "    clock: approx. " << hardware.approxMHz << " MHz (max)\n";
         }
+        const auto yesNo = [](bool value) { return value ? "yes" : "no"; };
+        std::cout << "    ISA (CPUID): AVX2 " << yesNo(hardware.avx2)
+                  << ", AVX-VNNI " << yesNo(hardware.avxVnni)
+                  << ", AVX-VNNI-INT8 " << yesNo(hardware.avxVnniInt8)
+                  << ", AVX-512F " << yesNo(hardware.avx512f)
+                  << ", AVX-512-VNNI " << yesNo(hardware.avx512Vnni)
+                  << ", AVX-512-BF16 " << yesNo(hardware.avx512Bf16)
+                  << ", AMX-TILE " << yesNo(hardware.amxTile)
+                  << ", AMX-INT8 " << yesNo(hardware.amxInt8)
+                  << ", AMX-BF16 " << yesNo(hardware.amxBf16)
+                  << (hardware.cpuHybrid ? ", hybrid big.LITTLE" : "") << '\n';
+        std::cout << "    OS enablement (XCR0): AVX " << yesNo(hardware.osAvx)
+                  << ", AVX-512 " << yesNo(hardware.osAvx512)
+                  << ", AMX " << yesNo(hardware.osAmx)
+                  << " | oneDNN waehlt automatisch die beste verfuegbare ISA;"
+                     " Menu P [I]/[V] setzen ONEDNN_MAX_CPU_ISA/ONEDNN_VERBOSE,\n"
+                  << "    [V] zeigt die tatsaechlich gewaehlten Kernel (z. B. brgemm:amx:* vs. avx2/vnni)\n";
         for (const auto& cache : hardware.caches) {
             std::cout << "    cache L" << cache.level << " " << cache.type << ": " << formatBytes(cache.sizeBytes);
             if (cache.instances > 1) {
@@ -918,6 +1199,7 @@ private:
             throw std::runtime_error("Image does not exist: " + settings_.imagePath.string());
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
+        ProcessAffinityGuard affinityGuard(settings_.cpuAffinityPerformanceOnly);
         const Image image = win::decodeImageFile(settings_.imagePath);
         auto engine = ensureEngine();
         const auto devices = engine->availableDevices();
@@ -1001,6 +1283,7 @@ private:
             throw std::invalid_argument("--benchdnn uses --size in the range 1..8192");
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
+        ProcessAffinityGuard affinityGuard(settings_.cpuAffinityPerformanceOnly);
         const std::string dimensions = std::to_string(size);
         const std::string arguments = "--mode=P --matmul --dt=u8:s8:f32 " + dimensions + "x" + dimensions +
                                       ":" + dimensions + "x" + dimensions;
@@ -1072,12 +1355,19 @@ private:
         options.performanceHint = settings.syntheticPerformanceHint;
         options.npuTiles = settings.syntheticTiles;
         options.npuStrategyC = settings.syntheticStrategyC;
+        options.graphMode = settings.syntheticGraph;
+        options.npuCompilationParams = settings.syntheticNpuCompilationParams;
         options.irPath = settings.syntheticIrPath;
         options.checkPrecision = settings.syntheticCheckPrecision;
+        options.checkPrecisionGenerated = settings.syntheticNpuEvidence;
         options.checkCpuExecution = settings.syntheticCpuEvidence;
-        options.m = settings.syntheticIrShape[0];
-        options.k = settings.syntheticIrShape[1];
-        options.n = settings.syntheticIrShape[2];
+        // Effective M/K/N: imported IR shape, or the generated rectangular
+        // shape; zero when a generated square tower runs.
+        const auto& shape = settings.syntheticIrPath.empty() ? settings.syntheticGenShape
+                                                             : settings.syntheticIrShape;
+        options.m = shape[0];
+        options.k = shape[1];
+        options.n = shape[2];
         return options;
     }
 
@@ -1112,14 +1402,22 @@ private:
         }
     }
 
-    void saveTunedParameters(const std::string& device, const SyntheticTuningParameters& parameters) const {
+    void saveTunedParameters(const std::string& device, const SyntheticTuningParameters& parameters,
+                             double finalTops) const {
         const auto path = tunedProfilePath(device);
         std::filesystem::create_directories(path.parent_path());
         auto temporary = path;
         temporary += ".tmp";
         {
             std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-            output << syntheticTuningToJson(parameters) << '\n';
+            // Parameter fields stay flat so syntheticTuningFromJson keeps
+            // reading the profile; metadata fields are ignored by it.
+            auto root = Json::parse(syntheticTuningToJson(parameters));
+            auto object = root.objectItems();
+            object.emplace("device", Json(device));
+            object.emplace("tunedAt", Json(currentLocalTimeString()));
+            object.emplace("finalMedianTops", Json(finalTops));
+            output << Json(std::move(object)).dump() << '\n';
             if (!output) {
                 throw std::runtime_error("Cannot write tuned synthetic profile: " + temporary.string());
             }
@@ -1134,6 +1432,35 @@ private:
         std::cout << "Saved tuned profile: " << path << '\n';
     }
 
+    struct ExistingTunedProfile {
+        bool readable = false;
+        std::string tunedAt;
+        SyntheticTuningParameters parameters;
+    };
+
+    ExistingTunedProfile loadExistingTunedProfile(const std::string& device) const {
+        ExistingTunedProfile existing;
+        const auto path = tunedProfilePath(device);
+        if (!std::filesystem::is_regular_file(path)) {
+            return existing;
+        }
+        existing.tunedAt = formatFileModificationTime(path);
+        std::ifstream input(path, std::ios::binary);
+        std::ostringstream content;
+        content << input.rdbuf();
+        try {
+            const auto root = Json::parse(content.str());
+            if (root.isObject() && root.contains("tunedAt") && root.at("tunedAt").isString()) {
+                existing.tunedAt = root.at("tunedAt").stringValue();
+            }
+            existing.parameters = syntheticTuningFromJson(content.str());
+            existing.readable = true;
+        } catch (const std::exception&) {
+            // Unreadable/corrupt profile: tunedAt still comes from the file time.
+        }
+        return existing;
+    }
+
     static void printTuningParameters(const SyntheticTuningParameters& parameters) {
         std::cout << "size " << parameters.size << " | layers " << parameters.layers
                   << " | requests " << (parameters.requests == 0 ? "auto" : std::to_string(parameters.requests))
@@ -1143,11 +1470,154 @@ private:
                   << " | turbo " << (parameters.npuTurbo ? "on" : "off");
     }
 
-    SyntheticTuningParameters tuneSyntheticDevice(const std::string& device) {
+    // Internal single-measurement worker (--synthetic-worker). Auto tuning and
+    // the Intel-optimal part run every measurement in this subprocess so a
+    // hanging NPU compiler/driver can be terminated by the parent after
+    // --tune-timeout-sec instead of freezing the interactive session.
+    int runSyntheticWorker() {
+        if (settings_.syntheticDevice.empty() || settings_.syntheticDevice == "all") {
+            throw std::invalid_argument("--synthetic-worker requires exactly one --device");
+        }
+        if (settings_.syntheticSize == 0) {
+            throw std::invalid_argument("--synthetic-worker requires --size");
+        }
+        auto engine = ensureEngine();  // configures the OpenVINO runtime for this process
+        (void)engine;
+        const auto options = makeSyntheticOptions(settings_);
+        const auto results = win::runSyntheticInt8PeakTest({settings_.syntheticDevice},
+                                                            {settings_.syntheticSize}, options);
+        if (results.size() != 1) {
+            throw std::runtime_error("Synthetic worker expected exactly one result");
+        }
+        const auto& result = results.front();
+        Json::Object out;
+        out.emplace("success", Json(result.success));
+        out.emplace("tops", Json(result.achievedTops));
+        out.emplace("error", Json(result.error));
+        out.emplace("compileMs", Json(result.compileMs));
+        out.emplace("requests", Json(static_cast<double>(result.requests)));
+        out.emplace("peakInt8Tops", Json(result.peakInt8Tops));
+        out.emplace("executionNote", Json(result.executionNote));
+        out.emplace("precisionEvidence", Json(result.precisionEvidence));
+        out.emplace("cpuExecutionEvidence", Json(result.cpuExecutionEvidence));
+        out.emplace("npuClusterEvidence", Json(result.npuClusterEvidence));
+        out.emplace("int8ExecutionVerified", Json(result.int8ExecutionVerified));
+        out.emplace("cpuInt8ExecutionVerified", Json(result.cpuInt8ExecutionVerified));
+        out.emplace("cpuAmxExecutionVerified", Json(result.cpuAmxExecutionVerified));
+        out.emplace("strategyOutputVerified", Json(result.strategyOutputVerified));
+        std::cout << "OVWB_WORKER_RESULT " << Json(std::move(out)).dump() << '\n' << std::flush;
+        return 0;
+    }
+
+    struct IsolatedSyntheticResult {
+        bool success = false;
+        bool timedOut = false;
+        double tops = 0.0;
+        double compileMs = 0.0;
+        double peakInt8Tops = 0.0;
+        std::string error;
+        std::string executionNote;
+        std::string precisionEvidence;
+        std::string cpuExecutionEvidence;
+        std::string npuClusterEvidence;
+        bool int8ExecutionVerified = false;
+        bool cpuInt8ExecutionVerified = false;
+        bool cpuAmxExecutionVerified = false;
+        bool strategyOutputVerified = false;
+    };
+
+    IsolatedSyntheticResult runSyntheticIsolated(const std::string& device,
+                                                 const SyntheticTuningParameters& parameters,
+                                                 bool evidence) const {
+        std::wstring arguments = L"--synthetic-worker --device " + win::quote(win::utf8ToWide(device)) +
+            L" --size " + std::to_wstring(parameters.size) +
+            L" --layers " + std::to_wstring(parameters.layers) +
+            L" --requests " + (parameters.requests == 0 ? std::wstring(L"auto")
+                                                         : std::to_wstring(parameters.requests)) +
+            L" --hint " + win::quote(win::utf8ToWide(parameters.performanceHint)) +
+            L" --iterations " + std::to_wstring(parameters.iterations) +
+            L" --warmup " + std::to_wstring(parameters.warmupIterations) +
+            L" --turbo " + (parameters.npuTurbo ? std::wstring(L"on") : std::wstring(L"off")) +
+            L" --graph " + win::quote(win::utf8ToWide(settings_.syntheticGraph));
+        if (!settings_.syntheticNpuCompilationParams.empty()) {
+            arguments += L" --npu-compilation-params " +
+                         win::quote(win::utf8ToWide(settings_.syntheticNpuCompilationParams));
+        }
+        if (parameters.npuTiles >= 0) {
+            arguments += L" --tiles " + std::to_wstring(parameters.npuTiles);
+        }
+        if (parameters.npuStrategyC > 0) {
+            arguments += L" --npu-strategy-c " + std::to_wstring(parameters.npuStrategyC);
+        }
+        if (!settings_.syntheticIrPath.empty()) {
+            arguments += L" --synthetic-ir " + win::quote(settings_.syntheticIrPath.wstring());
+            arguments += L" --ir-shape " + std::to_wstring(settings_.syntheticIrShape[0]) + L"x" +
+                         std::to_wstring(settings_.syntheticIrShape[1]) + L"x" +
+                         std::to_wstring(settings_.syntheticIrShape[2]);
+        }
+        arguments += L" --resource-root " + win::quote(settings_.resourceRoot.wstring());
+        arguments += L" --data-root " + win::quote(settings_.dataRoot.wstring());
+        if (!settings_.runtimeRoot.empty()) {
+            arguments += L" --runtime-root " + win::quote(settings_.runtimeRoot.wstring());
+        }
+        if (evidence) {
+            // Evidence runs are proof runs, not scoring runs: force all
+            // profiling evidence on, including generated NPU graphs.
+            arguments += L" --check-precision --npu-evidence --cpu-evidence";
+        } else {
+            arguments += L" --no-precision-check --no-npu-evidence --no-cpu-evidence";
+        }
+        const std::uint64_t timeoutSeconds = (std::min)(settings_.tuneTimeoutSeconds, std::uint64_t{86400});
+        const auto process = win::runProcessWithTimeout(modulePath().wstring(), arguments, true,
+                                                        static_cast<DWORD>(timeoutSeconds * 1000));
+        IsolatedSyntheticResult isolated;
+        isolated.timedOut = process.timedOut;
+        const std::string marker = "OVWB_WORKER_RESULT ";
+        const auto position = process.output.rfind(marker);
+        if (position == std::string::npos) {
+            isolated.error = process.timedOut
+                ? "Timeout nach " + std::to_string(timeoutSeconds) + " s (Prozess abgebrochen)"
+                : "Worker ohne Ergebnis (Exit " + std::to_string(process.exitCode) + "): " +
+                  process.output.substr((std::min)(process.output.size(), std::size_t{400}));
+            return isolated;
+        }
+        try {
+            const auto root = Json::parse(process.output.substr(position + marker.size()));
+            isolated.success = root.contains("success") && root.at("success").boolValue();
+            if (root.contains("tops")) isolated.tops = root.at("tops").numberValue();
+            if (root.contains("error")) isolated.error = root.at("error").stringValue();
+            if (root.contains("compileMs")) isolated.compileMs = root.at("compileMs").numberValue();
+            if (root.contains("peakInt8Tops")) isolated.peakInt8Tops = root.at("peakInt8Tops").numberValue();
+            if (root.contains("executionNote")) isolated.executionNote = root.at("executionNote").stringValue();
+            if (root.contains("precisionEvidence")) isolated.precisionEvidence = root.at("precisionEvidence").stringValue();
+            if (root.contains("cpuExecutionEvidence")) isolated.cpuExecutionEvidence = root.at("cpuExecutionEvidence").stringValue();
+            if (root.contains("npuClusterEvidence")) isolated.npuClusterEvidence = root.at("npuClusterEvidence").stringValue();
+            if (root.contains("int8ExecutionVerified")) isolated.int8ExecutionVerified = root.at("int8ExecutionVerified").boolValue();
+            if (root.contains("cpuInt8ExecutionVerified")) isolated.cpuInt8ExecutionVerified = root.at("cpuInt8ExecutionVerified").boolValue();
+            if (root.contains("cpuAmxExecutionVerified")) isolated.cpuAmxExecutionVerified = root.at("cpuAmxExecutionVerified").boolValue();
+            if (root.contains("strategyOutputVerified")) isolated.strategyOutputVerified = root.at("strategyOutputVerified").boolValue();
+        } catch (const std::exception& error) {
+            isolated.success = false;
+            isolated.error = std::string("Worker-Ergebnis nicht lesbar: ") + error.what();
+        }
+        if (process.timedOut) {
+            isolated.success = false;
+            isolated.error = "Timeout nach " + std::to_string(timeoutSeconds) + " s (Prozess abgebrochen)";
+        }
+        return isolated;
+    }
+
+    struct TunedSyntheticDevice {
+        SyntheticTuningParameters parameters;
+        double finalTops = 0.0;
+    };
+
+    TunedSyntheticDevice tuneSyntheticDevice(const std::string& device) {
         const bool importedIr = !settings_.syntheticIrPath.empty();
         const std::size_t finalIterations = settings_.iterations;
         const std::size_t finalWarmup = settings_.warmupIterations;
         SyntheticTuningParameters best = currentTuningParameters();
+        std::set<std::string> timedOutGeometries;  // size:layers that hit the timeout
         std::vector<SyntheticTuningStage> stages{
             SyntheticTuningStage::Geometry,
             SyntheticTuningStage::Execution,
@@ -1167,8 +1637,8 @@ private:
             const auto candidates = makeSyntheticTuningCandidates(best, device, importedIr, stage);
             std::vector<double> scores;
             scores.reserve(candidates.size());
-            std::cout << "  Tuning stage " << static_cast<int>(stage) << " (" << candidates.size()
-                      << " candidates, 3 repetitions)\n";
+            std::cout << "  " << device << " | tuning stage " << static_cast<int>(stage) << " ("
+                      << candidates.size() << " candidates, 3 repetitions)\n";
             for (const auto& candidate : candidates) {
                 auto search = candidate;
                 search.iterations = std::max<std::size_t>(3, std::min<std::size_t>(finalIterations, 8));
@@ -1180,36 +1650,48 @@ private:
                 const long double limit = static_cast<long double>(settings_.syntheticMemoryLimitMb) *
                                           1024.0L * 1024.0L;
                 if (settings_.syntheticMemoryLimitMb > 0 && estimated > limit) {
-                    std::cout << "    SKIP ";
+                    std::cout << "    " << device << " | SKIP ";
                     printTuningParameters(search);
                     std::cout << " | estimated " << formatByteEstimate(estimated) << " exceeds limit\n";
                     scores.push_back(0.0);
                     continue;
                 }
+                const std::string geometryKey =
+                    std::to_string(search.size) + ":" + std::to_string(search.layers);
+                if (timedOutGeometries.count(geometryKey) != 0) {
+                    std::cout << "    " << device << " | SKIP ";
+                    printTuningParameters(search);
+                    std::cout << " | geometry previously timed out\n";
+                    scores.push_back(0.0);
+                    continue;
+                }
                 std::vector<double> samples;
                 std::string lastError;
+                bool candidateTimedOut = false;
                 for (int repetition = 0; repetition < 3; ++repetition) {
-                    Settings candidateSettings = settings_;
-                    applyTuningParameters(candidateSettings, search);
-                    auto options = makeSyntheticOptions(candidateSettings);
-                    options.checkPrecision = false;
-                    options.checkCpuExecution = false;
-                    try {
-                        const auto results = win::runSyntheticInt8PeakTest({device}, {search.size}, options);
-                        if (!results.empty() && results.front().success && results.front().achievedTops > 0.0) {
-                            samples.push_back(results.front().achievedTops);
-                        } else if (!results.empty()) {
-                            lastError = results.front().error;
-                        }
-                    } catch (const std::exception& error) {
-                        lastError = error.what();
+                    const auto isolated = runSyntheticIsolated(device, search, false);
+                    if (isolated.timedOut) {
+                        candidateTimedOut = true;
+                        lastError = isolated.error;
+                        break;  // remaining repetitions would hit the same wall
                     }
+                    if (isolated.success && isolated.tops > 0.0) {
+                        samples.push_back(isolated.tops);
+                    } else {
+                        lastError = isolated.error;
+                    }
+                }
+                if (candidateTimedOut) {
+                    timedOutGeometries.insert(geometryKey);
                 }
                 const double score = samples.empty() ? 0.0 : medianOf(std::move(samples));
                 scores.push_back(score);
-                std::cout << "    ";
+                std::cout << "    " << device << " | ";
                 printTuningParameters(search);
                 std::cout << " | median " << score << " TOPS";
+                if (candidateTimedOut) {
+                    std::cout << " | TIMEOUT";
+                }
                 if (score == 0.0 && !lastError.empty()) {
                     std::cout << " | " << lastError;
                 }
@@ -1226,7 +1708,7 @@ private:
             best = candidates[bestIndex];
             best.iterations = finalIterations;
             best.warmupIterations = finalWarmup;
-            std::cout << "  Stage winner: ";
+            std::cout << "  " << device << " | stage winner: ";
             printTuningParameters(best);
             std::cout << " | " << scores[bestIndex] << " TOPS\n";
         }
@@ -1234,22 +1716,15 @@ private:
         std::vector<double> finalSamples;
         std::string finalError;
         for (int repetition = 0; repetition < 3; ++repetition) {
-            Settings finalSettings = settings_;
-            applyTuningParameters(finalSettings, best);
-            auto options = makeSyntheticOptions(finalSettings);
-            // Final scores use the same profiling-off conditions as the search.
-            // Evidence profiling remains available in the subsequent S run.
-            options.checkPrecision = false;
-            options.checkCpuExecution = false;
-            try {
-                const auto results = win::runSyntheticInt8PeakTest({device}, {best.size}, options);
-                if (!results.empty() && results.front().success && results.front().achievedTops > 0.0) {
-                    finalSamples.push_back(results.front().achievedTops);
-                } else if (!results.empty()) {
-                    finalError = results.front().error;
-                }
-            } catch (const std::exception& error) {
-                finalError = error.what();
+            const auto isolated = runSyntheticIsolated(device, best, false);
+            if (isolated.timedOut) {
+                finalError = isolated.error;
+                break;
+            }
+            if (isolated.success && isolated.tops > 0.0) {
+                finalSamples.push_back(isolated.tops);
+            } else {
+                finalError = isolated.error;
             }
         }
         if (finalSamples.empty()) {
@@ -1261,7 +1736,7 @@ private:
         printTuningParameters(best);
         std::cout << " | iterations " << best.iterations << " | warmup " << best.warmupIterations
                   << " | median " << finalScore << " TOPS\n";
-        return best;
+        return {best, finalScore};
     }
 
     void runAutoTune() {
@@ -1284,15 +1759,38 @@ private:
             throw std::invalid_argument("--synthetic-ir requires --ir-shape MxKxN before auto tuning");
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
+        ProcessAffinityGuard affinityGuard(settings_.cpuAffinityPerformanceOnly);
         std::cout << "Auto tuning synthetic parameters | devices: " << devices.size()
-                  << " | search repetitions: 3 | final repetitions: 3 | scoring profiling: off\n";
+                  << " | search repetitions: 3 | final repetitions: 3 | scoring profiling: off"
+                  << " | timeout per measurement: " << settings_.tuneTimeoutSeconds << " s\n";
         for (const auto& device : devices) {
+            const auto existing = loadExistingTunedProfile(device);
+            if (existing.readable || !existing.tunedAt.empty()) {
+                const auto path = tunedProfilePath(device);
+                std::cout << "Vorhandenes Tuning-Profil fuer " << device << " vom "
+                          << (existing.tunedAt.empty() ? "unbekanntem Zeitpunkt" : existing.tunedAt)
+                          << " | " << path << '\n';
+                bool overwrite = settings_.forceTune;
+                if (!overwrite && settings_.command == "interactive") {
+                    overwrite = confirm("Profil fuer " + device + " ueberschreiben und neu tunen?");
+                } else if (!overwrite && existing.readable) {
+                    std::cout << "  CLI-Lauf ohne --force: vorhandenes Profil bleibt erhalten.\n";
+                }
+                if (!overwrite && existing.readable) {
+                    tunedSynthetic_[device] = existing.parameters;
+                    std::cout << "  Behalte vorhandenes Profil fuer " << device << ".\n";
+                    continue;
+                }
+                if (!overwrite && !existing.readable) {
+                    std::cout << "  Warnung: Profil ist nicht lesbar und wird neu erstellt.\n";
+                }
+            }
             std::cout << "Auto tuning " << device << '\n';
-            const auto best = tuneSyntheticDevice(device);
-            tunedSynthetic_[device] = best;
-            saveTunedParameters(device, best);
+            const auto tuned = tuneSyntheticDevice(device);
+            tunedSynthetic_[device] = tuned.parameters;
+            saveTunedParameters(device, tuned.parameters, tuned.finalTops);
             if (devices.size() == 1) {
-                applyTuningParameters(settings_, best);
+                applyTuningParameters(settings_, tuned.parameters);
             }
         }
         settings_.syntheticProfile = "auto";
@@ -1308,6 +1806,7 @@ private:
             selected.emplace(device, tunedParametersForDevice(device));
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
+        ProcessAffinityGuard affinityGuard(settings_.cpuAffinityPerformanceOnly);
         std::cout << "Auto-tuned synthetic run | one saved parameter set per device\n";
         for (const auto& device : devices) {
             const Settings saved = settings_;
@@ -1345,6 +1844,7 @@ private:
             throw std::invalid_argument("NPU strategy C requires --device NPU");
         }
         PowerBoostGuard powerBoost(settings_.boostPower);
+        ProcessAffinityGuard affinityGuard(settings_.cpuAffinityPerformanceOnly);
         const bool irImport = !settings_.syntheticIrPath.empty();
         if (irImport && settings_.syntheticSweepSelected) {
             throw std::invalid_argument("IR import requires a single static model; disable Sweep (menu 9 E) and run one IR per command");
@@ -1353,7 +1853,15 @@ private:
                          settings_.syntheticIrShape[2] == 0)) {
             throw std::invalid_argument("--synthetic-ir requires --ir-shape MxKxN (or menu L)");
         }
-        const bool sweepRun = !irImport && settings_.syntheticSweep;
+        const bool genRect = !irImport && settings_.syntheticGenShape[0] > 0;
+        if (genRect && settings_.syntheticSweepSelected) {
+            throw std::invalid_argument("--shape requires a single static shape; disable Sweep (menu 9 E)");
+        }
+        if (genRect && settings_.syntheticLayers > 1 &&
+            settings_.syntheticGenShape[1] != settings_.syntheticGenShape[2]) {
+            throw std::invalid_argument("--shape with --layers > 1 requires K==N (chained towers)");
+        }
+        const bool sweepRun = !irImport && !genRect && settings_.syntheticSweep;
         // The standard ladder retains the original behavior. The full ladder
         // adds small decode-sized NPU runs and the wider CPU/GPU size range;
         // 1000 remains a non-aligned reference next to 1024.
@@ -1363,17 +1871,23 @@ private:
         const auto& sweepSizes = settings_.syntheticFullSweep ? fullSweep : standardSweep;
         const std::vector<std::uint64_t> sizes = irImport
             ? std::vector<std::uint64_t>{settings_.syntheticIrShape[0]}
-            : (settings_.syntheticSweep ? sweepSizes : std::vector<std::uint64_t>{settings_.syntheticSize});
+            : (genRect ? std::vector<std::uint64_t>{settings_.syntheticGenShape[0]}
+                       : (settings_.syntheticSweep ? sweepSizes
+                                                   : std::vector<std::uint64_t>{settings_.syntheticSize}));
         preflightSynthetic(settings_, devices, sizes);
         const auto options = makeSyntheticOptions(settings_);
         const auto printEffectiveParameters = [&]() {
             std::cout << "Effective synthetic parameters | profile: " << settings_.syntheticProfile
                       << " | device: " << settings_.syntheticDevice
                       << " | graph: " << (irImport ? "imported IR" : "generated tower")
+                      << " | mode: " << settings_.syntheticGraph
                       << " | run: ";
             if (irImport) {
                 std::cout << "shape " << settings_.syntheticIrShape[0] << "x"
                           << settings_.syntheticIrShape[1] << "x" << settings_.syntheticIrShape[2];
+            } else if (genRect) {
+                std::cout << "shape " << settings_.syntheticGenShape[0] << "x"
+                          << settings_.syntheticGenShape[1] << "x" << settings_.syntheticGenShape[2];
             } else if (sweepRun) {
                 std::cout << (settings_.syntheticFullSweep ? "full" : "standard") << " sweep";
             } else {
@@ -1395,8 +1909,12 @@ private:
             std::cout << " | strategy ladder: " << (settings_.syntheticStrategyLadder ? "on (A only)" : "off")
                       << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off")
                       << " | precision check: " << (settings_.syntheticCheckPrecision ? "on" : "off")
-                      << " | CPU evidence: " << (settings_.syntheticCpuEvidence ? "on" : "off")
-                      << " | memory limit: ";
+                      << " | NPU evidence: " << (settings_.syntheticNpuEvidence ? "on" : "off")
+                      << " | CPU evidence: " << (settings_.syntheticCpuEvidence ? "on" : "off");
+            if (!settings_.syntheticNpuCompilationParams.empty()) {
+                std::cout << " | NPU compilation params: " << settings_.syntheticNpuCompilationParams;
+            }
+            std::cout << " | memory limit: ";
             if (settings_.syntheticMemoryLimitMb == 0) std::cout << "unlimited";
             else std::cout << settings_.syntheticMemoryLimitMb << " MiB";
             std::cout << " | power boost: " << (settings_.boostPower ? "on" : "off") << '\n';
@@ -1418,6 +1936,15 @@ private:
                 std::cout << (i == 0 ? "" : ", ") << sizes[i];
             }
             std::cout << " (1000 = non-aligned reference)";
+        } else if (genRect) {
+            std::cout << "Synthetic dense INT8 MatMul tower (rectangular): MxKxN="
+                      << settings_.syntheticGenShape[0] << "x" << settings_.syntheticGenShape[1] << "x"
+                      << settings_.syntheticGenShape[2]
+                      << " (" << computeSyntheticFlops(settings_.syntheticGenShape[0],
+                                                       settings_.syntheticGenShape[2],
+                                                       settings_.syntheticGenShape[1],
+                                                       settings_.syntheticLayers) / 1e9
+                      << " GFLOP per inference)";
         } else {
             std::cout << "Synthetic dense INT8 MatMul tower: M=N=K=" << settings_.syntheticSize
                       << " (" << computeSyntheticFlops(settings_.syntheticSize, settings_.syntheticLayers) / 1e9
@@ -1429,6 +1956,10 @@ private:
             std::cout << "Devices run sequentially in this process; use separate --device runs for isolated measurements.\n";
         }
         const auto results = win::runSyntheticInt8PeakTest(devices, sizes, options);
+        if (collectSyntheticResults_) {
+            collectedSyntheticResults_.insert(collectedSyntheticResults_.end(),
+                                              results.begin(), results.end());
+        }
         std::string currentDevice;
         const win::SyntheticPeakResult* best = nullptr;
         const auto printShape = [](const win::SyntheticPeakResult& result) {
@@ -1489,6 +2020,18 @@ private:
                 if (result.optimalRequests > 0) {
                     std::cout << " | optimal requests: " << result.optimalRequests;
                 }
+                if (!result.engineUtilization.empty()) {
+                    std::cout << " | " << result.engineUtilization;
+                }
+                if (currentDevice == "CPU") {
+                    const win::HardwareInfo hardware = win::queryHardwareInfo();
+                    if (hardware.performanceCores > 0 || hardware.efficiencyCores > 0) {
+                        std::cout << " | cores: " << hardware.performanceCores << "P+"
+                                  << hardware.efficiencyCores << "E/LP-E";
+                    }
+                    std::cout << " | affinity: "
+                              << (settings_.cpuAffinityPerformanceOnly ? "P-cores only" : "all cores");
+                }
                 std::cout << '\n';
             }
             if (!result.success) {
@@ -1539,36 +2082,237 @@ private:
                 : "shape " + result.shape;
             updateTopsSummary(topsSummary, result.device, "", result.achievedTops, detail);
         }
-        printTopsSummary(topsSummary, "Synthetic benchmark TOPS summary (best achieved per device):");
-        printEffectiveParameters();
+        if (!collectSyntheticResults_) {
+            printTopsSummary(topsSummary, "Synthetic benchmark TOPS summary (best achieved per device):");
+            printEffectiveParameters();
+        }
+    }
+
+    static std::vector<TopsSummaryEntry> summarizeSyntheticResults(
+        const std::vector<win::SyntheticPeakResult>& results) {
+        std::vector<TopsSummaryEntry> summary;
+        for (const auto& result : results) {
+            if (!result.success || result.achievedTops <= 0.0 || result.device.empty()) {
+                continue;
+            }
+            const std::string detail = result.shape.empty()
+                ? "size " + std::to_string(result.size)
+                : "shape " + result.shape;
+            updateTopsSummary(summary, result.device, "", result.achievedTops, detail);
+        }
+        return summary;
+    }
+
+    // Part 2 of the two-part synthetic benchmark: every legitimate lever is
+    // tried per device (size/layers/requests, NPU tiles/turbo and the opt-in
+    // strategy C ladder). Each candidate runs in an isolated subprocess with
+    // a timeout, so a hanging compiler costs one timeout instead of freezing
+    // the session. Nothing is faked: scores come from real inferences and the
+    // winner gets an additional evidence run with profiling enabled.
+    std::vector<TopsSummaryEntry> runOptimalPart(const std::vector<std::string>& devices) {
+        std::vector<TopsSummaryEntry> summary;
+        const bool importedIr = !settings_.syntheticIrPath.empty();
+        const std::size_t finalIterations = settings_.iterations;
+        const std::size_t finalWarmup = settings_.warmupIterations;
+        for (const auto& device : devices) {
+            SyntheticTuningParameters base = currentTuningParameters();
+            try {
+                base = tunedParametersForDevice(device);
+            } catch (const std::exception&) {
+                std::cout << "  Kein getuntes Profil fuer " << device
+                          << "; Basis sind die aktuellen Einstellungen (Menu A tuned separat).\n";
+            }
+            const auto requestRange = win::queryAsyncRequestRange(device);
+            const std::size_t maxRequests = std::get<1>(requestRange) > 0
+                ? (std::min)(static_cast<std::size_t>(std::get<1>(requestRange)), std::size_t{64})
+                : 0;
+            const auto candidates = makeSyntheticOptimalCandidates(base, device, importedIr,
+                                                                    settings_.syntheticStrategyLadder,
+                                                                    maxRequests);
+            std::cout << " Intel-optimal " << device << " | " << candidates.size()
+                      << " Kandidaten | 1 Such-Messung je Kandidat | Timeout "
+                      << settings_.tuneTimeoutSeconds << " s";
+            if (maxRequests > 0) {
+                std::cout << " | async request range " << std::get<0>(requestRange) << ".."
+                          << std::get<1>(requestRange) << " (step " << std::get<2>(requestRange) << ")";
+            }
+            std::cout << '\n';
+            std::set<std::string> timedOutGeometries;
+            double bestScore = 0.0;
+            SyntheticTuningParameters best = base;
+            for (auto candidate : candidates) {
+                candidate.iterations = std::max<std::size_t>(3, std::min<std::size_t>(finalIterations, 8));
+                candidate.warmupIterations = std::min<std::size_t>(finalWarmup, 2);
+                const long double importedBytes = importedIr
+                    ? estimateSyntheticGraphBytes(settings_, candidate.size)
+                    : 0.0L;
+                const long double estimated =
+                    estimateSyntheticTuningGraphBytes(candidate, importedIr, importedBytes);
+                const long double limit = static_cast<long double>(settings_.syntheticMemoryLimitMb) *
+                                          1024.0L * 1024.0L;
+                if (settings_.syntheticMemoryLimitMb > 0 && estimated > limit) {
+                    std::cout << "    " << device << " | SKIP ";
+                    printTuningParameters(candidate);
+                    std::cout << " | estimated " << formatByteEstimate(estimated) << " exceeds limit\n";
+                    continue;
+                }
+                const std::string geometryKey =
+                    std::to_string(candidate.size) + ":" + std::to_string(candidate.layers);
+                if (timedOutGeometries.count(geometryKey) != 0) {
+                    std::cout << "    " << device << " | SKIP ";
+                    printTuningParameters(candidate);
+                    std::cout << " | geometry previously timed out\n";
+                    continue;
+                }
+                const auto isolated = runSyntheticIsolated(device, candidate, false);
+                if (isolated.timedOut) {
+                    timedOutGeometries.insert(geometryKey);
+                    std::cout << "    " << device << " | ";
+                    printTuningParameters(candidate);
+                    std::cout << " | TIMEOUT | " << isolated.error << '\n';
+                    continue;
+                }
+                const double score = isolated.success ? isolated.tops : 0.0;
+                std::cout << "    " << device << " | ";
+                printTuningParameters(candidate);
+                std::cout << " | " << score << " TOPS";
+                if (score <= 0.0 && !isolated.error.empty()) {
+                    std::cout << " | " << isolated.error;
+                }
+                std::cout << '\n';
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = candidate;
+                }
+            }
+            if (bestScore <= 0.0) {
+                std::cout << "  Intel-optimal " << device << ": kein erfolgreicher Kandidat.\n";
+                continue;
+            }
+            best.iterations = finalIterations;
+            best.warmupIterations = finalWarmup;
+            std::vector<double> finalSamples;
+            std::string finalError;
+            for (int repetition = 0; repetition < 3; ++repetition) {
+                const auto isolated = runSyntheticIsolated(device, best, false);
+                if (isolated.timedOut) {
+                    finalError = isolated.error;
+                    break;
+                }
+                if (isolated.success && isolated.tops > 0.0) {
+                    finalSamples.push_back(isolated.tops);
+                } else {
+                    finalError = isolated.error;
+                }
+            }
+            const double finalScore = finalSamples.empty() ? bestScore : medianOf(std::move(finalSamples));
+            std::cout << "  OPTIMAL " << device << " | ";
+            printTuningParameters(best);
+            std::cout << " | iterations " << best.iterations << " | warmup " << best.warmupIterations
+                      << " | median " << finalScore << " TOPS";
+            if (finalSamples.size() < 3 && !finalError.empty()) {
+                std::cout << " | " << finalError;
+            }
+            std::cout << '\n';
+            // Evidence run (always, for every winner): profiling enabled,
+            // short, NOT the scoring run. This is the INT8/FP16 proof.
+            {
+                auto evidenceParameters = best;
+                evidenceParameters.iterations =
+                    std::max<std::size_t>(3, std::min<std::size_t>(finalIterations, 8));
+                evidenceParameters.warmupIterations = std::min<std::size_t>(finalWarmup, 2);
+                const auto evidence = runSyntheticIsolated(device, evidenceParameters, true);
+                std::cout << "  Evidenz " << device << " (mit Profiling, nicht der Bewertungslauf): ";
+                if (evidence.timedOut) {
+                    std::cout << "Timeout\n";
+                } else if (!evidence.success) {
+                    std::cout << evidence.error << '\n';
+                } else {
+                    std::cout << evidence.tops << " TOPS";
+                    if (evidence.int8ExecutionVerified) std::cout << " | INT8 DPU inputs verified";
+                    if (evidence.cpuAmxExecutionVerified) std::cout << " | AMX INT8 exec_type verified";
+                    else if (evidence.cpuInt8ExecutionVerified) std::cout << " | CPU INT8 exec_type verified";
+                    if (evidence.strategyOutputVerified) std::cout << " | strategy output bit-identical";
+                    if (!evidence.npuClusterEvidence.empty()) std::cout << " | " << evidence.npuClusterEvidence;
+                    if (!evidence.precisionEvidence.empty()) std::cout << " | " << evidence.precisionEvidence;
+                    if (!evidence.cpuExecutionEvidence.empty()) std::cout << " | " << evidence.cpuExecutionEvidence;
+                    if (evidence.peakInt8Tops > 0.0) {
+                        std::cout << " | peak INT8 " << evidence.peakInt8Tops << " TOPS ("
+                                  << evidence.tops / evidence.peakInt8Tops * 100.0 << "%)";
+                    }
+                    std::cout << '\n';
+                }
+            }
+            const std::string detail = "size " + std::to_string(best.size) +
+                " | layers " + std::to_string(best.layers) +
+                " | requests " + (best.requests == 0 ? "auto" : std::to_string(best.requests));
+            updateTopsSummary(summary, device, "intel-optimal", finalScore, detail);
+        }
+        return summary;
+    }
+
+    void runSyntheticTwoPart() {
+        auto engine = ensureEngine();
+        const auto devices = resolveSyntheticDevices(*engine);
+        PowerBoostGuard powerBoost(settings_.boostPower);
+        ProcessAffinityGuard affinityGuard(settings_.cpuAffinityPerformanceOnly);
+        const bool savedBoost = settings_.boostPower;
+        settings_.boostPower = false;  // the outer guard owns the system-wide change
+        std::cout << "Zweiteiliges synthetisches Benchmark | Geraete: " << devices.size() << '\n';
+        std::vector<win::SyntheticPeakResult> part1;
+        std::vector<TopsSummaryEntry> part2;
+        try {
+            std::cout << "\n=== Teil 1: realistisch (aktuelle Einstellungen, wie Menu S) ===\n";
+            collectedSyntheticResults_.clear();
+            collectSyntheticResults_ = true;
+            runSynthetic();
+            collectSyntheticResults_ = false;
+            part1 = collectedSyntheticResults_;
+            collectedSyntheticResults_.clear();
+
+            std::cout << "\n=== Teil 2: Intel-optimal (alle Hebel pro Geraet, isoliert mit Timeout) ===\n";
+            part2 = runOptimalPart(devices);
+        } catch (...) {
+            collectSyntheticResults_ = false;
+            settings_.boostPower = savedBoost;
+            throw;
+        }
+        settings_.boostPower = savedBoost;
+
+        std::cout << "\n=== Gesamtergebnis: Teilergebnisse untereinander ===\n";
+        printTopsSummary(summarizeSyntheticResults(part1),
+                         "Teil 1 - realistisch (beste TOPS pro Geraet):");
+        printTopsSummary(part2, "Teil 2 - Intel-optimal (beste TOPS pro Geraet):");
     }
 
     int interactive() {
         std::cout << "OpenVINO Workbench - native C++ benchmark and enabler\n";
         while (true) {
-            std::cout << "\n[1] System check\n"
+            std::cout << "\nGrundsätzliches:\n"
+                         "[1] System check\n"
                          "[2] Download runtime and selected models\n"
+                         "[6] Set iterations and warmup\n"
+                         "[7] Install dependency or open driver page\n"
+                         "[P] Performance (scheme, boost, NPU turbo/background)\n"
+                         "[U] Open Windows Update\n"
+                         "\nBild-Benchmarks:\n"
                          "[3] Select standard or own image\n"
                          "[4] Select model (all/simple/medium/heavy/id)\n"
                          "[5] Select matrix (recommended/all/single/hetero/parallel)\n"
-                         "[6] Set iterations and warmup\n"
-                         "[7] Install dependency or open driver page\n"
-                         "[N] NPU background/delay and turbo (turbo currently "
-                         << (settings_.syntheticTurbo ? "on" : "off") << ")\n"
+                         "\nAuto-Tune (synthetische Benchmarks):\n"
+                         "[A] Auto-tune synthetic parameters (then use S)\n"
+                         "\nManuelle Auswahl (synthetische Benchmarks):\n"
                          "[9] Synthetic sweep/size options\n"
                          "[L] Synthetic profile/tower/request/IR/strategy options\n"
-                         "[P] Show/switch power scheme\n"
-                         "[T] Toggle power boost for runs (currently "
-                         << (settings_.boostPower ? "on" : "off") << ")\n"
-                         "[A] Auto-tune synthetic parameters (then use S)\n"
+                         "\nStarter:\n"
                          "[B] Start image benchmark\n"
                          "[S] Start synthetic benchmark (profile: " << settings_.syntheticProfile << ")\n"
-                         "[U] Open Windows Update\n"
-                         "[Q] Quit\n"
+                         "[D] Start two-part synthetic benchmark (realistic + Intel-optimal)\n"
+                         "  [Q]/[Esc]/[0] Beenden\n"
                          "> " << std::flush;
-            std::string command;
-            if (!std::getline(std::cin, command)) {
-                return 0;
+            std::string command = readMenuKey();
+            if (command.empty() && consoleInputActive()) {
+                continue;  // Enter/no-op key on a console: reprint the menu
             }
             try {
                 if (command == "1") systemCheck();
@@ -1576,9 +2320,12 @@ private:
                     installDependency("openvino-runtime-archive");
                     downloadModels(settings_.modelSelection);
                 } else if (command == "3") {
-                    std::cout << "[S] Standard image, [O] Own image: " << std::flush;
-                    std::string choice;
-                    std::getline(std::cin, choice);
+                    std::cout << "[S] Standard image, [O] Own image (0/ESC = zurück): " << std::flush;
+                    const std::string choice = readMenuKey();
+                    if (isBackInput(choice)) {
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (choice == "s" || choice == "S") settings_.imagePath = standardImage_;
                     else if (choice == "o" || choice == "O") {
                         const auto selected = win::chooseImageFile();
@@ -1586,58 +2333,69 @@ private:
                     }
                     std::cout << "Image: " << settings_.imagePath << '\n';
                 } else if (command == "4") {
-                    std::cout << "Model selection: " << std::flush;
-                    std::getline(std::cin, settings_.modelSelection);
+                    std::cout << "Model selection (0/ESC = zurück): " << std::flush;
+                    const std::string value = readTextLine();
+                    if (isBackInput(value)) {
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
+                    settings_.modelSelection = value;
                     selectModels(settings_.modelSelection);
                 } else if (command == "5") {
-                    std::cout << "Matrix: " << std::flush;
-                    std::getline(std::cin, settings_.matrix);
+                    std::cout << "Matrix (0/ESC = zurück): " << std::flush;
+                    const std::string value = readTextLine();
+                    if (isBackInput(value)) {
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
+                    settings_.matrix = value;
                 } else if (command == "6") {
-                    std::string value;
-                    std::cout << "Iterations: " << std::flush;
-                    std::getline(std::cin, value);
+                    const Settings snapshot = settings_;
+                    std::cout << "Iterations (0/ESC = zurück): " << std::flush;
+                    std::string value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     settings_.iterations = parseSize(value);
                     std::cout << "Warmup: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     settings_.warmupIterations = parseSize(value, true);
                 } else if (command == "7") {
-                    std::cout << "Dependency id: " << std::flush;
-                    std::string id;
-                    std::getline(std::cin, id);
+                    std::cout << "Dependency id (0/ESC = zurück): " << std::flush;
+                    const std::string id = readTextLine();
+                    if (isBackInput(id)) {
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     installDependency(id);
-                } else if (command == "n" || command == "N") {
-                    std::cout << "NPU background mode: " << (settings_.background ? "on" : "off")
-                              << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off") << '\n';
-                    settings_.background = !settings_.background;
-                    if (settings_.background) {
-                        std::cout << "Delay between inferences in ms: " << std::flush;
-                        std::string value;
-                        std::getline(std::cin, value);
-                        settings_.backgroundDelay = std::chrono::milliseconds(parseSize(value, true));
-                    }
-                    std::cout << "NPU turbo [" << (settings_.syntheticTurbo ? "on" : "off")
-                              << "], new value (on/off, Enter = keep): " << std::flush;
-                    std::string turboValue;
-                    std::getline(std::cin, turboValue);
-                    if (turboValue == "on") settings_.syntheticTurbo = true;
-                    else if (turboValue == "off") settings_.syntheticTurbo = false;
-                    else if (!turboValue.empty()) {
-                        throw std::invalid_argument("Invalid turbo value (expected on|off): " + turboValue);
-                    }
-                    std::cout << "NPU background mode: " << (settings_.background ? "on" : "off")
-                              << " | NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off") << '\n';
                 } else if (command == "9") {
-                    std::cout << "[S] Standard-Sweep, [F] Full-Sweep (Protokoll) oder [E] Einzelgröße [S]: "
+                    const Settings snapshot = settings_;
+                    std::cout << "[S] Standard-Sweep, [F] Full-Sweep (Protokoll) oder [E] Einzelgröße [S] (0/ESC = zurück): "
                               << std::flush;
-                    std::string choice;
-                    std::getline(std::cin, choice);
+                    const std::string choice = readMenuKey();
+                    if (isBackInput(choice)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (choice == "e" || choice == "E") {
                         settings_.syntheticSweep = false;
                         settings_.syntheticSweepSelected = false;
                         settings_.syntheticFullSweep = false;
-                        std::cout << "Matrix size M=N=K [" << settings_.syntheticSize << "]: " << std::flush;
-                        std::string value;
-                        std::getline(std::cin, value);
+                        std::cout << "Matrix size M=N=K [" << settings_.syntheticSize << "] (0/ESC = zurück): " << std::flush;
+                        const std::string value = readTextLine();
+                        if (isBackInput(value)) {
+                            settings_ = snapshot;
+                            std::cout << "Zurück\n";
+                            continue;
+                        }
                         if (!value.empty()) {
                             settings_.syntheticSize = parseSize(value);
                             settings_.syntheticSizeExplicit = true;
@@ -1653,29 +2411,51 @@ private:
                     }
                     std::cout << "Synthetic sweep options updated; press S to run\n";
                 } else if (command == "l" || command == "L") {
+                    const Settings snapshot = settings_;
+                    std::cout << "(0/ESC = zurück ohne Übernahme)\n";
                     std::string value;
                     std::cout << "Profile (manual/peak/decode/auto) [" << settings_.syntheticProfile
                               << "], Enter = keep: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (!value.empty()) {
                         settings_.syntheticProfile = parseSyntheticProfile(value);
                         applySyntheticProfile(settings_, SyntheticProfileOverrides{});
                     }
                     std::cout << "MatMul layers [" << settings_.syntheticLayers << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (!value.empty()) settings_.syntheticLayers = parseSize(value);
                     std::cout << "Requests (number or auto) [";
                     if (settings_.syntheticRequests == 0) std::cout << "auto";
                     else std::cout << settings_.syntheticRequests;
                     std::cout << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (!value.empty()) {
                         if (value == "auto") settings_.syntheticRequests = 0;
                         else settings_.syntheticRequests = parseSize(value);
                     }
                     std::cout << "Performance hint (throughput/latency) ["
                               << settings_.syntheticPerformanceHint << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (!value.empty()) {
                         if (value != "throughput" && value != "latency") {
                             throw std::invalid_argument("Invalid performance hint (expected throughput|latency): " + value);
@@ -1686,7 +2466,12 @@ private:
                     if (settings_.syntheticTiles < 0) std::cout << "auto";
                     else std::cout << settings_.syntheticTiles;
                     std::cout << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (!value.empty()) {
                         if (value == "auto") {
                             settings_.syntheticTiles = -1;
@@ -1703,14 +2488,24 @@ private:
                     if (settings_.syntheticStrategyC < 0) std::cout << "off";
                     else std::cout << settings_.syntheticStrategyC;
                     std::cout << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (!value.empty()) {
                         settings_.syntheticStrategyC = parseNpuStrategyC(value);
                         settings_.syntheticStrategyLadder = false;
                     }
                     std::cout << "NPU strategy C ladder for auto tuning (on/off) ["
                               << (settings_.syntheticStrategyLadder ? "on" : "off") << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (value == "on") {
                         settings_.syntheticStrategyLadder = true;
                         settings_.syntheticStrategyC = -1;
@@ -1723,7 +2518,12 @@ private:
                     if (settings_.syntheticIrPath.empty()) std::cout << "none";
                     else std::cout << settings_.syntheticIrPath.string();
                     std::cout << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (value == "none") settings_.syntheticIrPath.clear();
                     else if (!value.empty()) settings_.syntheticIrPath = pathFromUtf8(value);
                     std::cout << "IR shape MxKxN [";
@@ -1731,44 +2531,170 @@ private:
                     else std::cout << settings_.syntheticIrShape[0] << "x"
                                    << settings_.syntheticIrShape[1] << "x" << settings_.syntheticIrShape[2];
                     std::cout << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (!value.empty()) settings_.syntheticIrShape = parseIrShape(value);
                     std::cout << "Precision profiling for IR (on/off) ["
                               << (settings_.syntheticCheckPrecision ? "on" : "off") << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (value == "on") settings_.syntheticCheckPrecision = true;
                     else if (value == "off") settings_.syntheticCheckPrecision = false;
                     else if (!value.empty()) throw std::invalid_argument("Invalid precision check value (expected on|off): " + value);
                     std::cout << "CPU exec_type evidence (on/off) ["
                               << (settings_.syntheticCpuEvidence ? "on" : "off") << "]: " << std::flush;
-                    std::getline(std::cin, value);
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
                     if (value == "on") settings_.syntheticCpuEvidence = true;
                     else if (value == "off") settings_.syntheticCpuEvidence = false;
                     else if (!value.empty()) throw std::invalid_argument("Invalid CPU evidence value (expected on|off): " + value);
-                    std::cout << "Synthetic options updated\n";
-                } else if (command == "p" || command == "P") {
-                    std::cout << "Active power scheme: " << win::activePowerScheme() << '\n';
-                    std::cout << "Target: [H] High performance, [B] Balanced, [S] Power saver,"
-                                 " Enter = cancel: " << std::flush;
-                    std::string choice;
-                    std::getline(std::cin, choice);
-                    if (choice == "h" || choice == "H") settings_.powerScheme = "high-performance";
-                    else if (choice == "b" || choice == "B") settings_.powerScheme = "balanced";
-                    else if (choice == "s" || choice == "S") settings_.powerScheme = "power-saver";
-                    else {
-                        std::cout << "Cancelled\n";
+                    std::cout << "NPU task profiling for generated graphs (on/off) ["
+                              << (settings_.syntheticNpuEvidence ? "on" : "off") << "]: " << std::flush;
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
                         continue;
                     }
-                    changePowerScheme();
-                } else if (command == "t" || command == "T") {
-                    settings_.boostPower = !settings_.boostPower;
-                    std::cout << "Power boost for benchmark runs: "
-                              << (settings_.boostPower ? "on" : "off") << '\n';
+                    if (value == "on") settings_.syntheticNpuEvidence = true;
+                    else if (value == "off") settings_.syntheticNpuEvidence = false;
+                    else if (!value.empty()) throw std::invalid_argument("Invalid NPU evidence value (expected on|off): " + value);
+                    std::cout << "Graph mode (auto/plain/fq/qdq) ["
+                              << settings_.syntheticGraph << "]: " << std::flush;
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
+                    if (!value.empty()) {
+                        if (value != "auto" && value != "plain" && value != "fq" && value != "qdq") {
+                            throw std::invalid_argument("Invalid graph mode (expected auto|plain|fq|qdq): " + value);
+                        }
+                        settings_.syntheticGraph = value;
+                    }
+                    std::cout << "Generated tower shape MxKxN (or 'square') [";
+                    if (settings_.syntheticGenShape[0] == 0) std::cout << "square";
+                    else std::cout << settings_.syntheticGenShape[0] << "x" << settings_.syntheticGenShape[1]
+                                   << "x" << settings_.syntheticGenShape[2];
+                    std::cout << "]: " << std::flush;
+                    value = readTextLine();
+                    if (isBackInput(value)) {
+                        settings_ = snapshot;
+                        std::cout << "Zurück\n";
+                        continue;
+                    }
+                    if (value == "square") {
+                        settings_.syntheticGenShape = {0, 0, 0};
+                    } else if (!value.empty()) {
+                        if (!settings_.syntheticIrPath.empty()) {
+                            throw std::invalid_argument("Generated shape requires no imported IR (set NNCF IR XML to 'none')");
+                        }
+                        settings_.syntheticGenShape = parseIrShape(value);
+                        settings_.syntheticSize = settings_.syntheticGenShape[0];
+                        settings_.syntheticSizeExplicit = true;
+                        settings_.syntheticSweep = false;
+                        settings_.syntheticSweepSelected = false;
+                        settings_.syntheticFullSweep = false;
+                    }
+                    std::cout << "Synthetic options updated\n";
+                } else if (command == "p" || command == "P") {
+                    bool leave = false;
+                    while (!leave) {
+                        std::cout << "\nPerformance:\n"
+                                  << "[S] Power-Scheme: " << win::activePowerScheme() << '\n'
+                                  << "[B] Power-Boost: " << (settings_.boostPower ? "on" : "off") << '\n'
+                                  << "[N] NPU background: " << (settings_.background ? "on" : "off") << '\n'
+                                  << "[T] NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off") << '\n'
+                                  << "[C] CPU-Affinität: "
+                                  << (settings_.cpuAffinityPerformanceOnly ? "nur P-Kerne" : "alle Kerne") << '\n'
+                                  << "[I] oneDNN-ISA-Cap: "
+                                  << (settings_.onednnIsaCap.empty() ? "auto" : settings_.onednnIsaCap) << '\n'
+                                  << "[V] oneDNN verbose: " << (settings_.onednnVerbose ? "on" : "off") << '\n'
+                                  << "[0/ESC] zurück: " << std::flush;
+                        const std::string choice = readMenuKey();
+                        if (choice == "s" || choice == "S") {
+                            std::cout << "Active power scheme: " << win::activePowerScheme() << '\n';
+                            std::cout << "Target: [H] High performance, [B] Balanced, [S] Power saver,"
+                                         " Enter/0/ESC = zurück: " << std::flush;
+                            const std::string target = readMenuKey();
+                            if (isBackInput(target) || target.empty()) {
+                                std::cout << "Zurück\n";
+                            } else if (target == "h" || target == "H") {
+                                settings_.powerScheme = "high-performance";
+                                changePowerScheme();
+                            } else if (target == "b" || target == "B") {
+                                settings_.powerScheme = "balanced";
+                                changePowerScheme();
+                            } else if (target == "s" || target == "S") {
+                                settings_.powerScheme = "power-saver";
+                                changePowerScheme();
+                            } else {
+                                std::cout << "Cancelled\n";
+                            }
+                        } else if (choice == "b" || choice == "B") {
+                            settings_.boostPower = !settings_.boostPower;
+                            std::cout << "Power boost for benchmark runs: "
+                                      << (settings_.boostPower ? "on" : "off") << '\n';
+                        } else if (choice == "t" || choice == "T") {
+                            settings_.syntheticTurbo = !settings_.syntheticTurbo;
+                            std::cout << "NPU turbo: " << (settings_.syntheticTurbo ? "on" : "off") << '\n';
+                        } else if (choice == "n" || choice == "N") {
+                            settings_.background = !settings_.background;
+                            std::cout << "NPU background mode: " << (settings_.background ? "on" : "off")
+                                      << " (Bild-Benchmark auf NPU mit Priorität unter normal;"
+                                      << " Delay nur per CLI --background-delay-ms)\n";
+                        } else if (choice == "c" || choice == "C") {
+                            settings_.cpuAffinityPerformanceOnly = !settings_.cpuAffinityPerformanceOnly;
+                            std::cout << "CPU-Affinität: "
+                                      << (settings_.cpuAffinityPerformanceOnly ? "nur P-Kerne" : "alle Kerne")
+                                      << " (gilt für neue Läufe)\n";
+                        } else if (choice == "i" || choice == "I") {
+                            std::cout << "oneDNN-ISA-Cap ["
+                                      << (settings_.onednnIsaCap.empty() ? "auto" : settings_.onednnIsaCap)
+                                      << "], neuer Wert (Enter = auto, 0/ESC = zurück): " << std::flush;
+                            const std::string value = readTextLine();
+                            if (isBackInput(value)) {
+                                std::cout << "Zurück\n";
+                            } else {
+                                settings_.onednnIsaCap = value;
+                                win::setProcessEnvironment("ONEDNN_MAX_CPU_ISA", value);
+                                std::cout << "oneDNN-ISA-Cap: " << (value.empty() ? "auto" : value) << '\n';
+                                if (!runtimeKey_.empty()) {
+                                    std::cout << "  Hinweis: bei bereits geladenem oneDNN erst nach Neustart wirksam.\n";
+                                }
+                            }
+                        } else if (choice == "v" || choice == "V") {
+                            settings_.onednnVerbose = !settings_.onednnVerbose;
+                            win::setProcessEnvironment("ONEDNN_VERBOSE", settings_.onednnVerbose ? "1" : "");
+                            std::cout << "oneDNN verbose: " << (settings_.onednnVerbose ? "on" : "off") << '\n';
+                            if (!runtimeKey_.empty()) {
+                                std::cout << "  Hinweis: bei bereits geladenem oneDNN erst nach Neustart wirksam.\n";
+                            }
+                        } else if (isBackInput(choice) || choice.empty()) {
+                            leave = true;
+                        } else {
+                            std::cout << "Unknown choice\n";
+                        }
+                    }
                 } else if (command == "a" || command == "A") runAutoTune();
                 else if (command == "b" || command == "B") runBenchmark();
                 else if (command == "s" || command == "S") runSynthetic();
+                else if (command == "d" || command == "D") runSyntheticTwoPart();
                 else if (command == "u" || command == "U") win::openWindowsUpdate();
-                else if (command == "q" || command == "Q") return 0;
+                else if (command == "q" || command == "Q" || isBackInput(command)) return 0;
                 else std::cout << "Unknown menu command\n";
             } catch (const std::exception& error) {
                 std::cout << "Error: " << error.what() << '\n';
@@ -1793,15 +2719,24 @@ private:
                      "              [--sweep|--full-sweep] [--size 4096] [--device all|CPU|GPU|NPU]\n"
                      "              [--profile manual|peak|decode|auto] [--memory-limit-mb 4096]\n"
                      "              [--iterations 20] [--warmup 3] [--turbo on|off] [--boost-power]\n"
+                     "              [--cpu-affinity all|p-cores] [--onednn-isa <cap>] [--onednn-verbose]\n"
                      "              [--layers 1] [--requests 1|auto] [--hint throughput|latency]\n"
                      "              [--tiles N] [--npu-strategy-c off|N]\n"
+                     "              [--graph auto|plain|fq|qdq] [--shape MxKxN]\n"
                      "              [--synthetic-ir model.xml --ir-shape MxKxN]\n"
                      "              [--check-precision|--no-precision-check]\n"
+                     "              [--npu-evidence|--no-npu-evidence]\n"
                      "              [--cpu-evidence|--no-cpu-evidence]\n"
+                     "              [--npu-compilation-params \"<params>\"]\n"
                      "Auto tuning (menu A, then S):\n"
                      "  --auto-tune [--device all|CPU|GPU|NPU] [--synthetic-ir model.xml]\n"
                      "              [--memory-limit-mb 4096] [--iterations 20] [--warmup 3]\n"
-                     "              [--npu-strategy-ladder]\n"
+                     "              [--npu-strategy-ladder] [--tune-timeout-sec 300] [--force]\n"
+                     "Two-part synthetic benchmark (menu D):\n"
+                     "  --synthetic-benchmark --two-part\n"
+                     "              Teil 1 realistisch (aktuelle Einstellungen) und Teil 2\n"
+                     "              Intel-optimal (alle Hebel, isoliert mit Timeout), mit\n"
+                     "              getrennten Teilergebnissen am Ende untereinander.\n"
                      "External tools (optional, nothing installed automatically):\n"
                      "  --external-tools\n"
                      "  --benchdnn [--size 1024] [--boost-power]\n"
@@ -1830,10 +2765,30 @@ private:
                      "--auto-tune (menu A) searches size/layers, requests/hint and NPU\n"
                      "tiles/turbo sequentially with three-repeat medians, validates the\n"
                      "winner at full length, and saves one JSON profile per device under\n"
-                     "dataRoot/config. Search and final scores exclude precision/CPU profiling\n"
-                     "so their conditions match; S applies the enabled evidence options separately.\n"
+                     "dataRoot/config (with tunedAt date/time and final median TOPS).\n"
+                     "If a profile already exists, A shows its date/time and asks before\n"
+                     "overwriting; answering no keeps the saved profile. CLI runs keep\n"
+                     "existing profiles unless --force is given. Every measurement runs\n"
+                     "in an isolated worker subprocess that is terminated after\n"
+                     "--tune-timeout-sec (default 300 s), so a hanging NPU compiler\n"
+                     "costs one timeout instead of freezing the session; geometries that\n"
+                     "timed out are skipped for the rest of the run. Search and final\n"
+                     "scores exclude precision/CPU profiling so their conditions match;\n"
+                     "S applies the enabled evidence options separately.\n"
                      "--profile auto (or A followed by S) uses those\n"
                      "saved per-device settings; manual/peak/decode leave auto mode.\n"
+                     "--two-part (menu D) runs the synthetic benchmark in two clearly\n"
+                     "separated parts: part 1 realistic with the current settings (like\n"
+                     "S), part 2 Intel-optimal trying every legitimate lever per device\n"
+                     "with isolated timeout-protected measurements, a full-length final\n"
+                     "validation of the winner and an unconditional profiling evidence\n"
+                     "run (INT8/cluster proof, not the scoring run). Both sub-results are\n"
+                     "printed one below the other at the end. The part-2 ladder follows\n"
+                     "measurements on Core Ultra 7 355: NPU tiles are combined with sizes\n"
+                     "and layer counts (tiles pay off only at large sizes; 4096/4 layers/\n"
+                     "tiles 3 reached ~17.8 TOPS vs ~6.7 baseline), CPU/GPU vary sizes up\n"
+                     "to 8192/4096 with 1/4/8 layers, and the request sweep extends to the\n"
+                     "device-reported RANGE_FOR_ASYNC_INFER_REQUESTS maximum.\n"
                      "--npu-strategy-c off|N enables an experimental, model/shape-specific\n"
                      "NPU compiler strategy override for one run (default off). N must be a\n"
                      "power of two up to 1024. The app writes a baseline strategy JSON, scales\n"
@@ -1853,6 +2808,31 @@ private:
                      "runs, reporting DPU input tensor types and active DPU cluster PIDs from\n"
                      "a temporary task profile; --no-precision-check avoids this overhead and\n"
                      "also omits cluster evidence. Profiling can change DMA/CMX behavior.\n"
+                     "--npu-evidence enables the same task profiling for GENERATED NPU graphs\n"
+                     "(opt-in, default off, because profiling changes DMA/CMX behavior). It\n"
+                     "answers whether the FQ-annotated graph really runs as INT8 DPU tasks\n"
+                     "(measured on Core Ultra 7 355: yes, ui8 DPU inputs) and how many DPU\n"
+                     "clusters are active. The Intel-optimal part (menu D) always runs one\n"
+                     "separate evidence pass per winner, independent of this flag.\n"
+                     "--graph selects the generated graph variant: auto (device default:\n"
+                     "plain i8 for CPU/GPU with FQ fallback, FQ for NPU), plain (dense i8\n"
+                     "operands; the NPU compiler rejects these), fq (FakeQuantize-annotated\n"
+                     "FP32 chain), qdq (fq plus NPU_QDQ_OPTIMIZATION and\n"
+                     "NPU_COMPILER_DYNAMIC_QUANTIZATION compiler properties). The public\n"
+                     "OpenVINO 2026.3 API has no QuantizeLinear/DequantizeLinear ops, so a\n"
+                     "classic QDQ graph cannot be built in-process; the NPU compiler fuses\n"
+                     "the FQ pattern into INT8 DPU tasks either way (verify with\n"
+                     "--npu-evidence). Imported quantized IRs remain the way to run\n"
+                     "externally quantized (NNCF/QDQ) models via --synthetic-ir.\n"
+                     "--shape MxKxN runs a rectangular generated tower (input [M,K], weights\n"
+                     "[K,N], output [M,N]); chaining --layers > 1 requires K==N. Examples:\n"
+                     "M=64,K=4096,N=4096 (prefill-like), M=1,K=4096,N=4096 (decode-like).\n"
+                     "--shape applies to direct S runs and part 1 of menu D; auto-tuning\n"
+                     "and the Intel-optimal ladder use square towers. Mutually exclusive\n"
+                     "with --synthetic-ir (use --ir-shape there).\n"
+                     "--npu-compilation-params passes a raw NPU_COMPILATION_MODE_PARAMS\n"
+                     "string to the NPU compiler (experimental, e.g. \"optimization-level=2\");\n"
+                     "it is merged with the strategy-C flags when --npu-strategy-c is used.\n"
                      "--cpu-evidence enables opt-in CPU PERF_COUNT profiling and reports\n"
                      "AMX INT8, VNNI INT8, other INT8, mixed/ambiguous and floating\n"
                      "exec_type counts; mixed markers never unlock the INT8 peak gate;\n"
@@ -1878,14 +2858,32 @@ private:
                      "--power-scheme switches the Windows power scheme system-wide\n"
                      "(asks for confirmation); CPU/GPU clocks are not toggleable via\n"
                      "OpenVINO, the power scheme is their lever.\n"
-                     "--boost-power (menu T) temporarily switches to High performance for\n"
+                     "--boost-power (menu P) temporarily switches to High performance for\n"
                      "a benchmark/synthetic run and restores the previous scheme afterwards\n"
                      "(GUID-exact, also on error and via Ctrl+C handler). System-wide\n"
                      "during the run: all other apps get the high-performance scheme too.\n"
+                     "--cpu-affinity all|p-cores (menu P [C]) restricts benchmark runs to\n"
+                     "performance-class (P) cores via the process affinity mask; child\n"
+                     "processes (tuning workers) inherit the mask. Use it to A/B test\n"
+                     "whether E/LP-E cores help or hurt throughput on hybrid CPUs.\n"
+                     "--onednn-isa <cap> (menu P [I]) sets ONEDNN_MAX_CPU_ISA before the\n"
+                     "runtime loads, capping the oneDNN kernel ISA (e.g. AVX2,\n"
+                     "AVX512_CORE_VNNI, AVX512_CORE_AMX); empty/auto leaves dispatch at\n"
+                     "the best available ISA. --onednn-verbose (menu P [V]) sets\n"
+                     "ONEDNN_VERBOSE=1 so oneDNN prints the kernels it actually picks\n"
+                     "(brgemm:amx:* vs. vnni vs. avx2). Both require a restart when\n"
+                     "oneDNN is already loaded. Menu 1 (system check) reports the\n"
+                     "CPUID ISA features and the XCR0 OS enablement for AVX/AVX-512/AMX.\n"
                      "Without a command the interactive menu starts. B starts the image benchmark;\n"
-                     "S starts the synthetic benchmark. A tunes synthetic parameters first;\n"
-                     "menu 9 and L only change synthetic options. N shows/changes NPU\n"
-                     "background mode, delay and turbo on/off state.\n";
+                     "S starts the synthetic benchmark; D starts the two-part synthetic benchmark\n"
+                     "(realistic + Intel-optimal). A tunes synthetic parameters first;\n"
+                     "menu 9 and L only change synthetic options. P opens the performance\n"
+                     "submenu: power scheme, power boost, NPU turbo, NPU background mode,\n"
+                     "CPU affinity (all/P-cores), oneDNN ISA cap and oneDNN verbose\n"
+                     "(background affects image-benchmark NPU runs; the delay between\n"
+                     "inferences is only settable via --background-delay-ms).\n"
+                     "In interactive submenus, 0 or ESC returns to the main menu without\n"
+                     "applying the submenu entries; in the main menu Q, ESC or 0 quits.\n";
     }
 };
 

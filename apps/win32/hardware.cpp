@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <intrin.h>
 #include <map>
 #include <tuple>
 
@@ -68,7 +69,20 @@ void queryCpuTopology(HardwareInfo& info) {
         const auto* entry = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
         if (entry->Relationship == RelationProcessorCore) {
             ++info.physicalCores;
-            ++info.efficiencyClasses[entry->Processor.EfficiencyClass];
+            const unsigned role = entry->Processor.EfficiencyClass;
+            ++info.efficiencyClasses[role];
+            if (role == 0) {
+                ++info.performanceCores;
+                // Consumer parts are single-group; only group 0 masks are
+                // usable with SetProcessAffinityMask here.
+                for (WORD index = 0; index < entry->Processor.GroupCount; ++index) {
+                    if (entry->Processor.GroupMask[index].Group == 0) {
+                        info.performanceCoreMask |= static_cast<std::uint64_t>(entry->Processor.GroupMask[index].Mask);
+                    }
+                }
+            } else {
+                ++info.efficiencyCores;
+            }
         }
         offset += entry->Size;
     }
@@ -216,16 +230,81 @@ void queryNpu(HardwareInfo& info) {
 
 }
 
+void queryCpuIsaFeatures(HardwareInfo& info) {
+    // CPUID leaf 7 ISA features. Leaf 7.0 EAX holds the maximum subleaf;
+    // subleaf 1 is only queried when the CPU reports it.
+    int registers[4] = {0, 0, 0, 0};
+    __cpuidex(registers, 7, 0);
+    const int maxSubleaf = registers[0];
+    info.cpuHybrid = (registers[3] & (1 << 15)) != 0;
+    info.avx2 = (registers[1] & (1 << 5)) != 0;
+    info.avx512f = (registers[1] & (1 << 16)) != 0;
+    info.avx512Vnni = (registers[2] & (1 << 11)) != 0;
+    info.amxBf16 = (registers[3] & (1 << 22)) != 0;
+    info.amxTile = (registers[3] & (1 << 24)) != 0;
+    info.amxInt8 = (registers[3] & (1 << 25)) != 0;
+    if (maxSubleaf >= 1) {
+        __cpuidex(registers, 7, 1);
+        info.avxVnni = (registers[0] & (1 << 4)) != 0;
+        info.avx512Bf16 = (registers[0] & (1 << 5)) != 0;
+        info.avxVnniInt8 = (registers[3] & (1 << 4)) != 0;
+    }
+    // XCR0 OS enablement via XGETBV. Executing XGETBV without OSXSAVE raises
+    // #UD, so CPUID.1:ECX bit 27 must be checked first. oneDNN performs the
+    // same check at runtime before using AVX/AVX-512/AMX kernels.
+    __cpuidex(registers, 1, 0);
+    if ((registers[2] & (1 << 27)) != 0) {
+        const std::uint64_t xcr0 = _xgetbv(0);
+        info.osAvx = (xcr0 & 0x6) == 0x6;          // XCR0[2:1]
+        info.osAvx512 = (xcr0 & 0xE0) == 0xE0;     // XCR0[7:5]
+        info.osAmx = (xcr0 & 0x60000) == 0x60000;  // XCR0[18:17]
+    }
+}
+
 HardwareInfo queryHardwareInfo() {
     HardwareInfo info;
     info.cpuName = findCpuName();
     info.cpuVendor = readRegistryString(cpuKey, L"VendorIdentifier");
     info.approxMHz = readRegistryDword(cpuKey, L"~MHz");
     queryCpuTopology(info);
+    queryCpuIsaFeatures(info);
     queryCaches(info);
     info.gpus = findGpus();
     queryNpu(info);
     return info;
+}
+
+std::uint64_t limitProcessAffinityToPerformanceCores() {
+    HardwareInfo info;
+    queryCpuTopology(info);
+    if (info.performanceCoreMask == 0 || info.efficiencyCores == 0) {
+        return 0;  // no hybrid topology or no class-0 cores: nothing to restrict
+    }
+    DWORD_PTR previous = 0;
+    DWORD_PTR system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &previous, &system)) {
+        return 0;
+    }
+    const DWORD_PTR target = previous & static_cast<DWORD_PTR>(info.performanceCoreMask);
+    if (target == 0 || target == previous) {
+        return 0;
+    }
+    if (!SetProcessAffinityMask(GetCurrentProcess(), target)) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(previous);
+}
+
+bool restoreProcessAffinity(std::uint64_t previousMask) {
+    if (previousMask == 0) {
+        return false;
+    }
+    return SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(previousMask)) != 0;
+}
+
+void setProcessEnvironment(const std::string& name, const std::string& value) {
+    // nullptr value deletes the variable.
+    SetEnvironmentVariableA(name.c_str(), value.empty() ? nullptr : value.c_str());
 }
 
 }

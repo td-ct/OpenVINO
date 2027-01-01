@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -195,6 +196,70 @@ void testSyntheticTuner() {
     CHECK(clamped.npuStrategyC == -1);
     clamped.npuStrategyC = 2048;
     CHECK(ovwb::clampSyntheticTuningParameters(clamped).npuStrategyC == 1024);
+
+    // Intel-optimal ladder: base first, deduplicated, device-specific sizes.
+    const auto optimalCpu = ovwb::makeSyntheticOptimalCandidates(base, "CPU", false, false, 16);
+    CHECK(optimalCpu.size() > 10);
+    CHECK(optimalCpu.front().size == base.size && optimalCpu.front().layers == base.layers &&
+          optimalCpu.front().requests == base.requests);
+    bool has8192 = false;
+    bool hasAutoRequests = false;
+    bool hasMaxRequests = false;
+    bool hasEightLayers = false;
+    for (const auto& candidate : optimalCpu) {
+        if (candidate.size == 8192) has8192 = true;
+        if (candidate.requests == 0) hasAutoRequests = true;
+        if (candidate.requests == 16) hasMaxRequests = true;
+        if (candidate.layers == 8) hasEightLayers = true;
+    }
+    CHECK(has8192 && hasAutoRequests && hasMaxRequests && hasEightLayers);
+    const auto optimalCpuNoRange = ovwb::makeSyntheticOptimalCandidates(base, "CPU", false, false, 0);
+    for (const auto& candidate : optimalCpuNoRange) {
+        CHECK(candidate.requests != 16);
+    }
+    const auto optimalGpu = ovwb::makeSyntheticOptimalCandidates(base, "GPU", false, false, 0);
+    bool gpuHas8192 = false;
+    for (const auto& candidate : optimalGpu) {
+        if (candidate.size == 8192) gpuHas8192 = true;
+    }
+    CHECK(!gpuHas8192);
+    const auto optimalNpu = ovwb::makeSyntheticOptimalCandidates(base, "NPU", false, false, 0);
+    bool npuHasTiles = false;
+    bool npuHasStrategy = false;
+    bool npuTurboOn = true;
+    bool npuTilesWithLayers = false;
+    bool npuHasLargeTower = false;
+    for (const auto& candidate : optimalNpu) {
+        if (candidate.npuTiles > 0) {
+            npuHasTiles = true;
+            if (candidate.layers == 4) npuTilesWithLayers = true;
+        }
+        if (candidate.npuStrategyC > 0) npuHasStrategy = true;
+        if (!candidate.npuTurbo) npuTurboOn = false;
+        if (candidate.size == 4096 && candidate.layers == 4) npuHasLargeTower = true;
+    }
+    CHECK(npuHasTiles && npuTilesWithLayers && !npuHasStrategy && npuTurboOn && npuHasLargeTower);
+    const auto optimalNpuLadder = ovwb::makeSyntheticOptimalCandidates(base, "NPU", false, true, 0);
+    bool ladderHasStrategy = false;
+    for (const auto& candidate : optimalNpuLadder) {
+        if (candidate.npuStrategyC > 0) ladderHasStrategy = true;
+    }
+    CHECK(ladderHasStrategy);
+    // Imported IR keeps its geometry fixed; only execution parameters vary.
+    const auto optimalImported = ovwb::makeSyntheticOptimalCandidates(base, "NPU", true, false, 0);
+    for (const auto& candidate : optimalImported) {
+        CHECK(candidate.size == base.size && candidate.layers == base.layers);
+    }
+    // No duplicate candidates.
+    const auto optimalDuplicates = ovwb::makeSyntheticOptimalCandidates(base, "CPU", false, false, 0);
+    std::set<std::string> keys;
+    for (const auto& candidate : optimalDuplicates) {
+        const std::string key = std::to_string(candidate.size) + ":" + std::to_string(candidate.layers) +
+            ":" + std::to_string(candidate.requests) + ":" + candidate.performanceHint + ":" +
+            std::to_string(candidate.npuTiles) + ":" + std::to_string(candidate.npuStrategyC) + ":" +
+            (candidate.npuTurbo ? "1" : "0");
+        CHECK(keys.insert(key).second);
+    }
 }
 
 void testNpuStrategy() {
@@ -606,6 +671,17 @@ void testWin32RunProcess() {
     CHECK(silent.exitCode == 3);
     CHECK(silent.output.empty());
     checkThrows([&] { (void)ovwb::win::runProcess(systemDirectoryPath() + L"\\ovwb-missing.exe", L"", true); });
+
+    // Timeout variant: a fast command finishes normally, a slow one is killed.
+    const auto fast = ovwb::win::runProcessWithTimeout(cmd, L"/c echo hello", true, 60000);
+    CHECK(!fast.timedOut && fast.exitCode == 0);
+    CHECK(fast.output.find("hello") != std::string::npos);
+    const auto slow = ovwb::win::runProcessWithTimeout(cmd, L"/c ping -n 6 127.0.0.1 >nul", true, 1000);
+    CHECK(slow.timedOut);
+    const auto slowSilent = ovwb::win::runProcessWithTimeout(cmd, L"/c ping -n 6 127.0.0.1 >nul", false, 1000);
+    CHECK(slowSilent.timedOut);
+    const auto infinite = ovwb::win::runProcessWithTimeout(cmd, L"/c echo hello", true, INFINITE);
+    CHECK(!infinite.timedOut && infinite.exitCode == 0);
 }
 
 void testWin32DependencyDetection() {

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -57,7 +58,8 @@ std::wstring quote(const std::wstring& value) {
     return output;
 }
 
-ProcessResult runProcess(const std::wstring& application, const std::wstring& arguments, bool captureOutput) {
+ProcessResult runProcessWithTimeout(const std::wstring& application, const std::wstring& arguments,
+                                    bool captureOutput, DWORD timeoutMs) {
     std::wstring commandLine = quote(application);
     if (!arguments.empty()) {
         commandLine += L" " + arguments;
@@ -96,23 +98,67 @@ ProcessResult runProcess(const std::wstring& application, const std::wstring& ar
                                  " for " + wideToUtf8(application));
     }
     ProcessResult result;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     if (captureOutput) {
         std::array<char, 4096> buffer{};
-        while (true) {
+        bool exited = false;
+        while (!exited) {
+            // Drain whatever is available without blocking.
+            for (;;) {
+                DWORD available = 0;
+                if (!PeekNamedPipe(readPipe, nullptr, 0, nullptr, &available, nullptr) || available == 0) {
+                    break;
+                }
+                DWORD read = 0;
+                const DWORD chunk = (std::min)(available, static_cast<DWORD>(buffer.size()));
+                if (!ReadFile(readPipe, buffer.data(), chunk, &read, nullptr) || read == 0) {
+                    break;
+                }
+                result.output.append(buffer.data(), read);
+            }
+            const DWORD waitResult = WaitForSingleObject(process.hProcess, 15);
+            if (waitResult == WAIT_OBJECT_0) {
+                exited = true;
+            } else if (waitResult != WAIT_TIMEOUT) {
+                CloseHandle(readPipe);
+                CloseHandle(process.hThread);
+                CloseHandle(process.hProcess);
+                throw std::runtime_error("WaitForSingleObject failed with error " +
+                                         std::to_string(GetLastError()));
+            } else if (timeoutMs != INFINITE && std::chrono::steady_clock::now() >= deadline) {
+                result.timedOut = true;
+                TerminateProcess(process.hProcess, 1);
+                WaitForSingleObject(process.hProcess, INFINITE);
+                exited = true;
+            }
+        }
+        // Final drain: the process is gone, so ReadFile returns the remaining
+        // bytes and then fails with ERROR_BROKEN_PIPE instead of blocking.
+        for (;;) {
             DWORD read = 0;
-            const BOOL ok = ReadFile(readPipe, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr);
-            if (!ok || read == 0) {
+            if (!ReadFile(readPipe, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) ||
+                read == 0) {
                 break;
             }
             result.output.append(buffer.data(), read);
         }
         CloseHandle(readPipe);
+    } else {
+        const DWORD waitResult = WaitForSingleObject(process.hProcess, timeoutMs);
+        if (waitResult == WAIT_TIMEOUT) {
+            result.timedOut = true;
+            TerminateProcess(process.hProcess, 1);
+        }
+        WaitForSingleObject(process.hProcess, INFINITE);
     }
-    WaitForSingleObject(process.hProcess, INFINITE);
     GetExitCodeProcess(process.hProcess, &result.exitCode);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     return result;
+}
+
+ProcessResult runProcess(const std::wstring& application, const std::wstring& arguments, bool captureOutput) {
+    return runProcessWithTimeout(application, arguments, captureOutput, INFINITE);
 }
 
 std::vector<unsigned> parseVersion(const std::string& value) {

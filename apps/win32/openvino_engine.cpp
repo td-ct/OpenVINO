@@ -238,33 +238,37 @@ struct SyntheticModelStorage {
     std::vector<float> floatWeights;
 };
 
-std::size_t syntheticWeightCount(std::uint64_t size, std::size_t layers) {
-    if (size == 0 || layers == 0) {
-        throw std::invalid_argument("Synthetic matrix size and layer count must be greater than zero");
+std::size_t syntheticWeightCount(std::uint64_t k, std::uint64_t n, std::size_t layers) {
+    if (k == 0 || n == 0 || layers == 0) {
+        throw std::invalid_argument("Synthetic matrix dimensions and layer count must be greater than zero");
     }
-    const std::size_t n = static_cast<std::size_t>(size);
+    const std::size_t kk = static_cast<std::size_t>(k);
+    const std::size_t nn = static_cast<std::size_t>(n);
     const auto maximum = std::numeric_limits<std::size_t>::max();
-    if (n > maximum / n) {
+    if (kk > maximum / nn) {
         throw std::overflow_error("Synthetic matrix dimensions overflow the host size type");
     }
-    const std::size_t square = n * n;
-    if (layers > maximum / square) {
+    const std::size_t perLayer = kk * nn;
+    if (layers > maximum / perLayer) {
         throw std::overflow_error("Synthetic MatMul tower is too large for the host size type");
     }
-    return square * layers;
+    return perLayer * layers;
 }
 
 // Dense INT8 MatMul tower with plain i8 operands. Plugins that execute integer
 // math natively (CPU, GPU) can run this as true INT8; the NPU/VPUX compiler
 // rejects plain i8 MatMul operands, hence the fallback below. Every layer has
-// its own constant weight matrix and consumes the previous layer's output.
-std::shared_ptr<ov::Model> buildPlainInt8MatmulModel(std::uint64_t size, std::size_t layers,
+// its own constant weight matrix [K,N] and consumes the previous layer's
+// output [M,N]; chaining layers>1 therefore requires K==N (validated by the
+// caller). Input is [M,K], output [M,N].
+std::shared_ptr<ov::Model> buildPlainInt8MatmulModel(std::uint64_t m, std::uint64_t k, std::uint64_t n,
+                                                      std::size_t layers,
                                                       SyntheticModelStorage& storage) {
-    const std::size_t weightCount = syntheticWeightCount(size, layers);
-    const std::size_t n = static_cast<std::size_t>(size);
+    const std::size_t weightCount = syntheticWeightCount(k, n, layers);
     const std::size_t layerWeightCount = weightCount / layers;
-    const ov::Shape shape{n, n};
-    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, shape);
+    const ov::Shape inputShape{static_cast<std::size_t>(m), static_cast<std::size_t>(k)};
+    const ov::Shape weightShape{static_cast<std::size_t>(k), static_cast<std::size_t>(n)};
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, inputShape);
     storage.int8Weights.resize(weightCount);
     for (std::size_t i = 0; i < storage.int8Weights.size(); ++i) {
         const auto mixed = static_cast<std::uint32_t>(i * 2654435761u);
@@ -277,7 +281,7 @@ std::shared_ptr<ov::Model> buildPlainInt8MatmulModel(std::uint64_t size, std::si
         // instantiate OPENVINO_THROW and import the ov::Exception::default_msg
         // data symbol, which breaks /DELAYLOAD linking (LNK1194).
         const auto constant = std::make_shared<ov::op::v0::Constant>(
-            ov::element::i8, shape, storage.int8Weights.data() + layer * layerWeightCount);
+            ov::element::i8, weightShape, storage.int8Weights.data() + layer * layerWeightCount);
         auto matmul = std::make_shared<ov::op::v0::MatMul>(current, constant, false, false);
         current = matmul;
     }
@@ -287,15 +291,18 @@ std::shared_ptr<ov::Model> buildPlainInt8MatmulModel(std::uint64_t size, std::si
 
 // Fallback graph for plugins that reject plain i8 operands: FP32 MatMul chain
 // with symmetric FakeQuantize annotation (real domain [-1, 1], 255 levels =
-// scale 1/127 with integer zero point). This is not proof of native INT8
-// execution; the graph note and the device-specific verification below remain
-// necessary when interpreting TOPS.
-std::shared_ptr<ov::Model> buildQuantizedMatmulModel(std::uint64_t size, std::size_t layers,
+// scale 1/127 with integer zero point). The NPU compiler fuses this FQ pattern
+// into INT8 DPU tasks (verified via task profiling: ui8 DPU inputs); other
+// plugins may execute it in floating point, so the graph note and the
+// device-specific verification below remain necessary when interpreting TOPS.
+// Input is [M,K], weights [K,N], output [M,N]; chaining layers>1 requires K==N.
+std::shared_ptr<ov::Model> buildQuantizedMatmulModel(std::uint64_t m, std::uint64_t k, std::uint64_t n,
+                                                      std::size_t layers,
                                                       SyntheticModelStorage& storage) {
-    const std::size_t weightCount = syntheticWeightCount(size, layers);
-    const std::size_t n = static_cast<std::size_t>(size);
+    const std::size_t weightCount = syntheticWeightCount(k, n, layers);
     const std::size_t layerWeightCount = weightCount / layers;
-    const ov::Shape shape{n, n};
+    const ov::Shape inputShape{static_cast<std::size_t>(m), static_cast<std::size_t>(k)};
+    const ov::Shape weightShape{static_cast<std::size_t>(k), static_cast<std::size_t>(n)};
     static const float limitLow = -1.0F;
     static const float limitHigh = 1.0F;
     const auto scalar = [](const float* value) {
@@ -305,7 +312,7 @@ std::shared_ptr<ov::Model> buildQuantizedMatmulModel(std::uint64_t size, std::si
         return std::make_shared<ov::op::v0::FakeQuantize>(data, scalar(&limitLow), scalar(&limitHigh),
                                                           scalar(&limitLow), scalar(&limitHigh), 255);
     };
-    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputShape);
     storage.floatWeights.resize(weightCount);
     for (std::size_t i = 0; i < storage.floatWeights.size(); ++i) {
         const auto mixed = static_cast<std::uint32_t>(i * 2654435761u);
@@ -314,7 +321,7 @@ std::shared_ptr<ov::Model> buildQuantizedMatmulModel(std::uint64_t size, std::si
     std::shared_ptr<ov::Node> current = input;
     for (std::size_t layer = 0; layer < layers; ++layer) {
         const auto constant = std::make_shared<ov::op::v0::Constant>(
-            ov::element::f32, shape, storage.floatWeights.data() + layer * layerWeightCount);
+            ov::element::f32, weightShape, storage.floatWeights.data() + layer * layerWeightCount);
         auto matmul = std::make_shared<ov::op::v0::MatMul>(quantize(current), quantize(constant), false, false);
         current = matmul;
     }
@@ -385,8 +392,10 @@ bool isTurboPropertyError(const std::string& message) {
     return lower.find("npu_turbo") != std::string::npos || lower.find("turbo") != std::string::npos;
 }
 
-std::string importedShape(const SyntheticPeakOptions& options) {
-    if (options.irPath.empty()) {
+std::string effectiveShape(const SyntheticPeakOptions& options) {
+    // Set for imported IR (validated nonzero) and for generated rectangular
+    // towers (options.m > 0); empty for generated square towers.
+    if (options.m == 0) {
         return {};
     }
     return std::to_string(options.m) + "x" + std::to_string(options.k) + "x" + std::to_string(options.n);
@@ -575,16 +584,20 @@ void validateStrategyOutput(ov::InferRequest& request, const StrategyReference& 
 
 StrategyCompilation compileStrategyC(ov::Core& core, const std::shared_ptr<ov::Model>& model,
                                      const std::string& device, const ov::AnyMap& configuration,
-                                     std::int64_t targetC, std::string& executionNote) {
+                                     std::int64_t targetC, const std::string& additionalParams,
+                                     std::string& executionNote) {
     static std::mutex workspaceMutex;
     std::lock_guard<std::mutex> workspaceLock(workspaceMutex);
     ScopedStrategyWorkspace workspace(model.get());
     double compileMs = 0.0;
+    const auto mergeParams = [&additionalParams](const std::string& strategyFlags) {
+        return additionalParams.empty() ? strategyFlags : additionalParams + " " + strategyFlags;
+    };
 
     auto baselineConfiguration = configuration;
     baselineConfiguration.insert_or_assign("NPU_BYPASS_UMD_CACHING", ov::Any{true});
     baselineConfiguration.insert_or_assign(
-        "NPU_COMPILATION_MODE_PARAMS", ov::Any{std::string("write-strategy-to-json=true")});
+        "NPU_COMPILATION_MODE_PARAMS", ov::Any{mergeParams("write-strategy-to-json=true")});
     auto compileStart = std::chrono::steady_clock::now();
     auto baseline = compileWithTurboRetry(core, model, device, baselineConfiguration, executionNote);
     compileMs += elapsedMs(compileStart, std::chrono::steady_clock::now());
@@ -602,7 +615,7 @@ StrategyCompilation compileStrategyC(ov::Core& core, const std::shared_ptr<ov::M
     strategyConfiguration.insert_or_assign("NPU_BYPASS_UMD_CACHING", ov::Any{true});
     strategyConfiguration.insert_or_assign(
         "NPU_COMPILATION_MODE_PARAMS",
-        ov::Any{std::string("read-strategy-from-json=true write-strategy-to-json=true")});
+        ov::Any{mergeParams("read-strategy-from-json=true write-strategy-to-json=true")});
     compileStart = std::chrono::steady_clock::now();
     auto compiled = compileWithTurboRetry(core, model, device, strategyConfiguration, executionNote);
     compileMs += elapsedMs(compileStart, std::chrono::steady_clock::now());
@@ -1026,7 +1039,7 @@ void collectCpuExecutionEvidence(ov::InferRequest& request, SyntheticPeakResult&
         std::ostringstream summary;
         summary << "CPU MatMul exec_type: AMX INT8 " << amxInt8Count
                 << ", VNNI INT8 " << vnniInt8Count
-                << ", other INT8 " << otherInt8Count
+                << ", INT8 ohne ISA-Hinweis " << otherInt8Count
                 << ", mixed/ambiguous " << mixedCount
                 << ", floating " << floatingCount
                 << ", other " << otherCount;
@@ -1035,7 +1048,13 @@ void collectCpuExecutionEvidence(ov::InferRequest& request, SyntheticPeakResult&
         } else if (!examples.str().empty()) {
             summary << " [" << examples.str() << "]";
         }
-        summary << " | exec_type evidence only; cross-check ONEDNN_VERBOSE=1 or an ISA A/B run";
+        // exec_type is a node label, not a reliable kernel name: oneDNN has
+        // been observed picking brgemm:avx2_vnni_2 while exec_type reported
+        // "brgemm_avx2_i8". The authoritative kernel evidence is
+        // ONEDNN_VERBOSE=1 (menu P [V]).
+        summary << " | exec_type ist ein Node-Label, kein zuverlaessiger Kernel-Nachweis"
+                   " (oneDNN waehlte z. B. brgemm:avx2_vnni_2, waehrend exec_type"
+                   " 'brgemm_avx2_i8' meldete); verlaesslich: Menu P [V] (ONEDNN_VERBOSE=1)";
         result.cpuExecutionEvidence = summary.str();
         const std::size_t int8Count = amxInt8Count + vnniInt8Count + otherInt8Count;
         result.cpuInt8ExecutionVerified = matmulCount > 0 && int8Count == matmulCount;
@@ -1053,14 +1072,15 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
     result.device = device;
     result.deviceName = coreProperty(core, device, "FULL_DEVICE_NAME");
     result.size = size;
-    result.shape = importedShape(options);
+    result.shape = effectiveShape(options);
     result.layers = options.layers;
     result.npuStrategyC = device == "NPU" ? options.npuStrategyC : -1;
     result.plainInt8Graph = plainInt8Graph;
     result.optimalRequests = parseRequestCount(coreProperty(core, device, "OPTIMAL_NUMBER_OF_INFER_REQUESTS"));
     result.executionNote = graphNote;
-    const bool collectNpuEvidence = device == "NPU" && options.checkPrecision &&
-        (!options.irPath.empty() || options.npuStrategyC > 0);
+    const bool collectNpuEvidence = device == "NPU" &&
+        ((options.checkPrecision && (!options.irPath.empty() || options.npuStrategyC > 0)) ||
+         options.checkPrecisionGenerated);
     try {
         ov::AnyMap configuration;
         // String Anys avoid inline enum/property conversion paths that can
@@ -1093,6 +1113,17 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
             if (options.npuTiles >= 0) {
                 configuration.emplace("NPU_TILES", ov::Any{options.npuTiles});
             }
+            if (options.graphMode == "qdq") {
+                // QDQ-format optimizations for the FQ-annotated graph (the
+                // public 2026.3 API has no QuantizeLinear/DequantizeLinear ops;
+                // the NPU compiler fuses the FQ pattern into INT8 DPU tasks).
+                configuration.emplace("NPU_QDQ_OPTIMIZATION", ov::Any{true});
+                configuration.emplace("NPU_COMPILER_DYNAMIC_QUANTIZATION", ov::Any{true});
+            }
+            if (!options.npuCompilationParams.empty()) {
+                configuration.emplace("NPU_COMPILATION_MODE_PARAMS",
+                                      ov::Any{options.npuCompilationParams});
+            }
         }
         std::optional<StrategyCompilation> strategyCompilation;
         const auto compileStart = std::chrono::steady_clock::now();
@@ -1100,7 +1131,8 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
             if (device == "NPU" && options.npuStrategyC > 0) {
                 strategyCompilation.emplace(
                     compileStrategyC(core, model, device, configuration,
-                                     options.npuStrategyC, result.executionNote));
+                                     options.npuStrategyC, options.npuCompilationParams,
+                                     result.executionNote));
                 return std::move(strategyCompilation->compiled);
             }
             return compileWithTurboRetry(core, model, device, configuration, result.executionNote);
@@ -1117,6 +1149,40 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
             }
         }
         result.requests = requestCount;
+        // Utilization telemetry: what the plugin actually configured for this
+        // compiled model (streams/threads on CPU, EU count on GPU, tiles on NPU).
+        if (device == "CPU") {
+            const std::string streams = compiledProperty(compiled, "NUM_STREAMS");
+            const std::string threads = compiledProperty(compiled, "INFERENCE_NUM_THREADS");
+            if (!streams.empty()) {
+                result.engineUtilization = "streams: " + streams;
+            }
+            if (!threads.empty()) {
+                if (!result.engineUtilization.empty()) {
+                    result.engineUtilization += " | ";
+                }
+                result.engineUtilization += "threads: " + threads;
+            }
+        } else if (device == "GPU") {
+            const std::string eus = coreProperty(core, device, "GPU_EXECUTION_UNITS_COUNT");
+            const std::string uarch = coreProperty(core, device, "GPU_UARCH_VERSION");
+            if (!eus.empty()) {
+                result.engineUtilization = "EUs: " + eus;
+            }
+            if (!uarch.empty()) {
+                if (!result.engineUtilization.empty()) {
+                    result.engineUtilization += " | ";
+                }
+                result.engineUtilization += "uarch: " + uarch;
+            }
+        } else if (device == "NPU") {
+            const std::string maxTiles = coreProperty(core, device, "NPU_MAX_TILES");
+            result.engineUtilization = std::string("tiles: ") +
+                (options.npuTiles >= 0 ? std::to_string(options.npuTiles) : "auto");
+            if (!maxTiles.empty()) {
+                result.engineUtilization += " (max " + maxTiles + ")";
+            }
+        }
         std::vector<ov::InferRequest> requests;
         requests.reserve(requestCount);
         for (std::size_t i = 0; i < requestCount; ++i) {
@@ -1156,9 +1222,13 @@ SyntheticPeakResult runSyntheticOnDevice(ov::Core& core, const std::shared_ptr<o
         if (device == "CPU" && options.checkCpuExecution) {
             collectCpuExecutionEvidence(requests.front(), result);
         }
-        const double flopsPerInference = options.irPath.empty()
-            ? computeSyntheticFlops(size, options.layers)
-            : computeSyntheticFlops(options.m, options.n, options.k, options.layers);
+        // Effective dimensions: imported IR and generated rectangular towers
+        // carry m/k/n; generated square towers use the size for all three.
+        const std::uint64_t effectiveM = options.m > 0 ? options.m : size;
+        const std::uint64_t effectiveK = options.m > 0 ? options.k : size;
+        const std::uint64_t effectiveN = options.m > 0 ? options.n : size;
+        const double flopsPerInference =
+            computeSyntheticFlops(effectiveM, effectiveN, effectiveK, options.layers);
         result.achievedTops = computeAchievedTops(flopsPerInference, result.throughputFps);
         result.peakInt8Tops = devicePeakInt8Tops(core, device);
         if (device == "GPU") {
@@ -1252,6 +1322,26 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
             throw std::invalid_argument("Imported IR requires nonzero M, N and K dimensions");
         }
     }
+    if (options.graphMode != "auto" && options.graphMode != "plain" &&
+        options.graphMode != "fq" && options.graphMode != "qdq") {
+        throw std::invalid_argument("Synthetic graph mode must be auto, plain, fq or qdq");
+    }
+    const bool rectangular = !importIr && options.m > 0;
+    if (rectangular) {
+        if (sizes.size() != 1 || sizes.front() != options.m) {
+            throw std::invalid_argument("Rectangular generated tower requires exactly one size matching --shape M");
+        }
+        if (options.n == 0 || options.k == 0) {
+            throw std::invalid_argument("Rectangular generated tower requires nonzero M, N and K dimensions");
+        }
+        if (options.n > 8192 || options.k > 8192) {
+            throw std::invalid_argument("Synthetic matrix dimensions must be between 1 and 8192");
+        }
+        if (options.layers > 1 && options.k != options.n) {
+            throw std::invalid_argument(
+                "Chained MatMul towers require K==N (a layer output [M,N] feeds the next [M,K] input)");
+        }
+    }
     ov::Core core;
     std::vector<SyntheticPeakResult> results;
     results.reserve(devices.size() * sizes.size());
@@ -1261,7 +1351,7 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
         result.deviceName = coreProperty(core, device, "FULL_DEVICE_NAME");
         result.optimalRequests = parseRequestCount(coreProperty(core, device, "OPTIMAL_NUMBER_OF_INFER_REQUESTS"));
         result.size = size;
-        result.shape = importedShape(options);
+        result.shape = effectiveShape(options);
         result.layers = options.layers;
         result.npuStrategyC = device == "NPU" ? options.npuStrategyC : -1;
         result.error = message;
@@ -1291,41 +1381,48 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
                 continue;
             }
             try {
-                if (device == "NPU") {
-                    // Plain i8 MatMul operands are rejected by the NPU compiler.
-                    // Start with the FQ-annotated graph instead of emitting a
-                    // known compiler error for every ladder step.
+                const std::uint64_t dimM = options.m > 0 ? options.m : size;
+                const std::uint64_t dimK = options.m > 0 ? options.k : size;
+                const std::uint64_t dimN = options.m > 0 ? options.n : size;
+                const bool tower = options.layers > 1;
+                // Constant storage must outlive compilation and inference; the
+                // lambdas keep it alive exactly until runSyntheticOnDevice returns.
+                const auto runPlain = [&]() {
+                    SyntheticModelStorage plainStorage;
+                    const auto plainModel =
+                        buildPlainInt8MatmulModel(dimM, dimK, dimN, options.layers, plainStorage);
+                    return runSyntheticOnDevice(core, plainModel, device,
+                                                tower ? "graph: dense i8 matmul tower"
+                                                      : "graph: dense i8 matmul",
+                                                size, true, options);
+                };
+                const auto runQuantized = [&](const std::string& note) {
                     SyntheticModelStorage quantizedStorage;
                     const auto quantizedModel =
-                        buildQuantizedMatmulModel(size, options.layers, quantizedStorage);
-                    result = runSyntheticOnDevice(core, quantizedModel, device,
-                                                  options.layers == 1
-                                                      ? "graph: FQ-annotated matmul (NPU direct)"
-                                                      : "graph: FQ-annotated matmul tower (NPU direct)",
-                                                  size, false, options);
+                        buildQuantizedMatmulModel(dimM, dimK, dimN, options.layers, quantizedStorage);
+                    return runSyntheticOnDevice(core, quantizedModel, device, note, size, false, options);
+                };
+                const std::string fqNote = tower ? "graph: FQ-annotated matmul tower"
+                                                 : "graph: FQ-annotated matmul";
+                if (options.graphMode == "plain") {
+                    result = runPlain();
+                } else if (options.graphMode == "fq" || options.graphMode == "qdq") {
+                    result = runQuantized(options.graphMode == "qdq" ? fqNote + " (qdq optimizations)"
+                                                                     : fqNote);
+                } else if (device == "NPU") {
+                    // auto: plain i8 MatMul operands are rejected by the NPU
+                    // compiler, so start with the FQ-annotated graph instead of
+                    // emitting a known compiler error for every ladder step.
+                    result = runQuantized(fqNote + " (NPU direct)");
                 } else {
-                    // The model and its constant storage are destroyed before a
-                    // fallback graph is built, keeping peak host memory bounded.
-                    {
-                        SyntheticModelStorage plainStorage;
-                        const auto plainModel = buildPlainInt8MatmulModel(size, options.layers, plainStorage);
-                        result = runSyntheticOnDevice(core, plainModel, device,
-                                                      options.layers == 1 ? "graph: dense i8 matmul"
-                                                                          : "graph: dense i8 matmul tower",
-                                                      size, true, options);
-                    }
+                    // auto: plain i8 first, FQ fallback for plugins that reject
+                    // plain i8 MatMul operands (historical behavior).
+                    result = runPlain();
                     if (!result.success) {
-                        // Fallback for plugins that reject plain i8 MatMul operands.
                         SyntheticPeakResult fallback;
                         try {
-                            SyntheticModelStorage quantizedStorage;
-                            const auto quantizedModel =
-                                buildQuantizedMatmulModel(size, options.layers, quantizedStorage);
-                            fallback = runSyntheticOnDevice(core, quantizedModel, device,
-                                                            options.layers == 1
-                                                                ? "graph: FQ-annotated fallback (i8 operands rejected)"
-                                                                : "graph: FQ-annotated matmul tower fallback",
-                                                            size, false, options);
+                            fallback = runQuantized(tower ? "graph: FQ-annotated matmul tower fallback (i8 operands rejected)"
+                                                          : "graph: FQ-annotated fallback (i8 operands rejected)");
                         } catch (const std::exception& error) {
                             fallback = failure(device, size, error.what());
                         }
@@ -1354,6 +1451,36 @@ std::vector<SyntheticPeakResult> runSyntheticInt8PeakTest(const std::vector<std:
         }
     }
     return results;
+}
+
+std::tuple<unsigned, unsigned, unsigned> queryAsyncRequestRange(const std::string& device) {
+    try {
+        ov::Core core;
+        std::ostringstream out;
+        core.get_property(device, "RANGE_FOR_ASYNC_INFER_REQUESTS").print(out);
+        // The printed form contains the tuple values (min, max, step); extract
+        // up to three unsigned integers in order. String-based access keeps
+        // this free of inline Any::as<T> throw paths (DELAYLOAD linking).
+        std::tuple<unsigned, unsigned, unsigned> range{0u, 0u, 0u};
+        unsigned* slots[3] = {&std::get<0>(range), &std::get<1>(range), &std::get<2>(range)};
+        const std::string text = out.str();
+        std::size_t found = 0;
+        for (std::size_t i = 0; i < text.size() && found < 3;) {
+            if (!std::isdigit(static_cast<unsigned char>(text[i]))) {
+                ++i;
+                continue;
+            }
+            std::size_t end = i;
+            while (end < text.size() && std::isdigit(static_cast<unsigned char>(text[end]))) {
+                ++end;
+            }
+            *slots[found++] = static_cast<unsigned>(std::stoul(text.substr(i, end - i)));
+            i = end;
+        }
+        return range;
+    } catch (const std::exception&) {
+        return {0u, 0u, 0u};
+    }
 }
 
 }

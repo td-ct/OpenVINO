@@ -119,6 +119,124 @@ std::vector<SyntheticTuningParameters> makeSyntheticTuningCandidates(
     return candidates;
 }
 
+std::vector<SyntheticTuningParameters> makeSyntheticOptimalCandidates(
+    const SyntheticTuningParameters& base, const std::string& device,
+    bool importedIr, bool npuStrategyLadder, std::size_t maxRequests) {
+    const SyntheticTuningParameters clampedBase = clampSyntheticTuningParameters(base);
+    std::vector<SyntheticTuningParameters> candidates;
+    std::set<std::string> seen;
+    const auto add = [&](SyntheticTuningParameters parameters) {
+        parameters = clampSyntheticTuningParameters(std::move(parameters));
+        if (seen.insert(candidateKey(parameters)).second) {
+            candidates.push_back(std::move(parameters));
+        }
+    };
+    // The base (current or tuned) configuration is always a candidate.
+    add(clampedBase);
+
+    std::vector<std::size_t> requestsList{1, 4, 8, 0};
+    if (maxRequests > 8 && maxRequests <= 64) {
+        requestsList.push_back(maxRequests);
+    }
+
+    if (importedIr) {
+        // The IR fixes the geometry; only execution parameters may vary.
+        for (const std::size_t requests : requestsList) {
+            auto candidate = clampedBase;
+            candidate.requests = requests;
+            add(std::move(candidate));
+        }
+        for (const std::string& hint : {std::string("throughput"), std::string("latency")}) {
+            auto candidate = clampedBase;
+            candidate.performanceHint = hint;
+            add(std::move(candidate));
+        }
+    } else if (device == "NPU") {
+        // Empirical map on Core Ultra 7 355 (FQ graph, turbo on): tiles only
+        // pay off at large sizes (4096: ~6.7 -> ~13 TOPS), layer towers add
+        // pipeline depth (4096 / 4 layers / tiles 3: ~17.8 TOPS), and requests
+        // alone barely move the NPU. The ladder therefore combines tiles with
+        // sizes and layer counts instead of varying one coordinate at a time.
+        const std::vector<std::pair<std::uint64_t, std::vector<std::size_t>>> geometry{
+            {1024, {1, 2, 4, 8}},
+            {2048, {1, 2, 4, 8}},
+            {4096, {1, 2, 4}},
+        };
+        for (const auto& [size, layersList] : geometry) {
+            for (const std::size_t layers : layersList) {
+                for (const std::size_t requests : {std::size_t{1}, std::size_t{4}}) {
+                    auto candidate = clampedBase;
+                    candidate.size = size;
+                    candidate.layers = layers;
+                    candidate.requests = requests;
+                    candidate.performanceHint = "throughput";
+                    candidate.npuTurbo = true;
+                    add(std::move(candidate));
+                }
+            }
+        }
+        // Tiles combined with the larger geometries (measured: 3 > 2 > auto at 4096).
+        for (const std::uint64_t size : {std::uint64_t{2048}, std::uint64_t{4096}}) {
+            for (const std::size_t layers : {std::size_t{1}, std::size_t{4}}) {
+                for (const std::int64_t tiles : {std::int64_t{1}, std::int64_t{2}, std::int64_t{3}}) {
+                    for (const std::size_t requests : {std::size_t{1}, std::size_t{4}}) {
+                        auto candidate = clampedBase;
+                        candidate.size = size;
+                        candidate.layers = layers;
+                        candidate.requests = requests;
+                        candidate.npuTiles = tiles;
+                        candidate.performanceHint = "throughput";
+                        candidate.npuTurbo = true;
+                        add(std::move(candidate));
+                    }
+                }
+            }
+        }
+        // Request range on the best-known geometry (4096, 4 layers, tiles 3).
+        for (const std::size_t requests : requestsList) {
+            auto candidate = clampedBase;
+            candidate.size = 4096;
+            candidate.layers = 4;
+            candidate.requests = requests;
+            candidate.npuTiles = 3;
+            candidate.performanceHint = "throughput";
+            candidate.npuTurbo = true;
+            add(std::move(candidate));
+        }
+        if (npuStrategyLadder) {
+            for (const std::int64_t strategyC : {std::int64_t{4}, std::int64_t{8}, std::int64_t{16}}) {
+                auto candidate = clampedBase;
+                candidate.size = 4096;
+                candidate.layers = 4;
+                candidate.requests = 4;
+                candidate.npuTiles = 3;
+                candidate.npuStrategyC = strategyC;
+                candidate.performanceHint = "throughput";
+                candidate.npuTurbo = true;
+                add(std::move(candidate));
+            }
+        }
+    } else {
+        const bool gpu = device == "GPU";
+        const std::vector<std::uint64_t> sizes = gpu
+            ? std::vector<std::uint64_t>{clampedBase.size, 1024, 2048, 4096}
+            : std::vector<std::uint64_t>{clampedBase.size, 1024, 2048, 4096, 8192};
+        for (const auto size : sizes) {
+            for (const std::size_t layers : {std::size_t{1}, std::size_t{4}, std::size_t{8}}) {
+                for (const std::size_t requests : requestsList) {
+                    auto candidate = clampedBase;
+                    candidate.size = size;
+                    candidate.layers = layers;
+                    candidate.requests = requests;
+                    candidate.performanceHint = "throughput";
+                    add(std::move(candidate));
+                }
+            }
+        }
+    }
+    return candidates;
+}
+
 double medianOf(std::vector<double> samples) {
     if (samples.empty()) {
         throw std::invalid_argument("Median requires at least one sample");
